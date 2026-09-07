@@ -51,9 +51,9 @@ from unicorn.x86_const import (
 MODELO_FASE1 = "openai/gpt-oss-120b"
 MODELO_FASE2 = "qwen/qwen3.8-27b"
 
-CAMINHO_TODOS_BLOCOS = Path(r"teste_candidatos_llm.jsonl")
-CAMINHO_CADEIA_ALVO = Path(r"teste_cadeia_alvo.txt")
-CAMINHO_AMBIENTE = Path(r"teste_ambiente_emulacao.json")
+CAMINHO_TODOS_BLOCOS = Path(r"candidatos_llm.jsonl")
+CAMINHO_CADEIA_ALVO = Path(r"cadeia_alvo.txt")
+CAMINHO_AMBIENTE = Path(r"ambiente_emulacao.json")
 
 ARQUIVO_SAIDA = "resultado_layout_completo.txt"
 
