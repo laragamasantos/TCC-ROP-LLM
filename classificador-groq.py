@@ -438,6 +438,27 @@ Para cada slot, você deve definir o tipo:
 - "STACK_DATA": Para valores consumidos por POPs.
 - "PADDING_DUMMY": Para lixo/espaço consumido por offsets (RET N, compensações).
 
+EXEMPLO DE COMO VOCÊ DEVE PREENCHER O LAYOUT DA PILHA:
+[
+  {
+    "slot": 0,
+    "passo_origem": 1,
+    "tipo": "GADGET_ADDR",
+    "valor_hex": "0x10004000",
+    "gadget_id": "GTEST_POP_EAX"
+  },
+  {
+    "slot": 1,
+    "passo_origem": 1,
+    "tipo": "STACK_DATA",
+    "valor_hex": "0x11111111"
+  }
+]
+
+REGRAS CRÍTICAS PARA O LAYOUT:
+1. NUNCA retorne um "layout_completo_pilha" vazio. Ele deve conter no mínimo os "GADGET_ADDR".
+2. Lembre-se que instruções como PUSHAD, PUSH e POP alteram o ESP dinamicamente. Se um gadget altera o ESP (ex: PUSHAD subtrai 32 bytes), o próximo GADGET_ADDR ou STACK_DATA exigirá compensações matemáticas severas com PADDING_DUMMY ou apontará para endereços fora da sequência normal. 
+
 Sua resposta deve ser estritamente em JSON.
 """
 
@@ -476,12 +497,11 @@ OPÇÕES POR PASSO:
 
 TAREFA:
 1. Escolha uma sequência válida para cada passo.
-2. Construa o "layout_completo_pilha" com a representação exata de como a memória deve ser estruturada.
+2. Construa o "layout_completo_pilha".
 
-Responda somente com um JSON válido contendo estritamente as seguintes chaves:
-- passos_selecionados
-- analise_efeitos_colaterais
-- layout_completo_pilha
+A chave "analise_efeitos_colaterais" deve ter no MÁXIMO 2 frases. Seja conciso para não estourar o limite de tokens.
+
+Responda somente com um JSON válido contendo estritamente: passos_selecionados, analise_efeitos_colaterais, layout_completo_pilha.
 """
 
 
@@ -2803,7 +2823,7 @@ def executar_fase2(
                 prompt_atual,
                 SCHEMA_FASE2,
                 INSTRUCAO_SISTEMA_FASE2,
-                2000,
+                900,
             )
 
             dados_llm = extrair_json_valido(
@@ -2982,9 +3002,6 @@ def executar_fase2(
                     f"    - {erro}"
                 )
 
-            print("[*] Aguardando 60s antes da reflexão para não estourar a cota...")
-            time.sleep(60)
-
         except Exception as erro:
 
             print(
@@ -2995,9 +3012,6 @@ def executar_fase2(
             feedback_unicorn = (
                 f"Falha interna: {erro}"
             )
-
-    print("[*] Aguardando 60s antes da reflexão para não estourar a cota...")
-    time.sleep(60)
 
     return resultado_final
 
@@ -3320,35 +3334,10 @@ def main() -> None:
     # --------------------------------------------------------------------------
     # FASE 2
     # --------------------------------------------------------------------------
-
-    cache_teste = {
-        1: [
-            {
-                "sequencia_gadgets": [
-                    {
-                        "id": "GTEST_POP_EAX",
-                        "address": "0x10004000",
-                        "asm": "POP EAX ; RET"
-                    }
-                ]
-            }
-        ],
-        2: [
-            {
-                "sequencia_gadgets": [
-                    {
-                        "id": "GTEST_PUSHAD",
-                        "address": "0x10005000",
-                        "asm": "PUSHAD ; RET"
-                    }
-                ]
-            }
-        ],
-    }
     resultado_final = executar_fase2(
         cliente,
         cadeia_original,
-        cache_teste,
+        cache,
         mapa_gadgets,
         gadgets_por_id,
         postcondicoes,
