@@ -1,0 +1,2 @@
+{"target":{"index":1,"asm":"POP EAX ; RET"},"candidate":{"id":"GTEST_POP_EAX","address":"0x10004000","asm":"POP EAX ; RET"}}
+{"target":{"index":2,"asm":"PUSHAD ; RETN"},"candidate":{"id":"GTEST_PUSHAD","address":"0x10005000","asm":"PUSHAD ; RET"}}
