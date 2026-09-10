@@ -1,17 +1,16 @@
 {
-  "initial_registers": {
-    "EAX": "0xAAAAAAAA",
-    "EBX": "0xBBBBBBBB",
-    "ECX": "0xCCCCCCCC",
-    "EDX": "0xDDDDDDDD",
-    "ESI": "0xEEEEEEEE",
-    "EDI": "0x20000000",
-    "EBP": "0x99999999",
-    "ESP": "0x2fff0004",
-    "EIP": "0x10004000"
-  },
-  "memory": {},
-  "stack_base": "0x2fff0000",
-  "stack_size": "0x00010000",
-  "stack_headroom": "0x00002000"
+    "initial_registers": {
+        "EAX": "0x010ECBE8",
+        "EBX": "0x00000000",
+        "ECX": "0x010C0BF8",
+        "EDX": "0x00E90608",
+        "ESI": "0x010ECBE0",
+        "EDI": "0x01069008",
+        "EBP": "0x01058220"
+    },
+    "memory": {
+        "0x5D511358": "0x7C801AD4"
+    },
+    "stack_base": "0x10000000",
+    "stack_size": "0x00100000"
 }

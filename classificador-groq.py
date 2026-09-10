@@ -11,60 +11,57 @@ from typing import Dict, List, Optional, Tuple, Any, Set
 
 import keystone
 from groq import Groq, RateLimitError
+from unicorn import Uc, UcError
 from unicorn import (
     UC_ARCH_X86,
     UC_MODE_32,
-    UC_PROT_ALL,
-    UC_PROT_READ,
-    UC_PROT_EXEC,
-    Uc,
-    UcError,
     UC_HOOK_CODE,
     UC_HOOK_MEM_READ,
     UC_HOOK_MEM_WRITE,
-    UC_HOOK_MEM_FETCH_UNMAPPED,
-    UC_HOOK_MEM_READ_UNMAPPED,
-    UC_HOOK_MEM_WRITE_UNMAPPED,
+    UC_HOOK_MEM_INVALID,
     UC_MEM_READ,
     UC_MEM_WRITE,
-    UC_MEM_FETCH_UNMAPPED,
-    UC_MEM_READ_UNMAPPED,
-    UC_MEM_WRITE_UNMAPPED,
+    UC_MEM_FETCH,
+    UC_PROT_READ,
+    UC_PROT_WRITE,
+    UC_PROT_EXEC,
 )
 from unicorn.x86_const import (
     UC_X86_REG_EAX,
-    UC_X86_REG_EBP,
     UC_X86_REG_EBX,
     UC_X86_REG_ECX,
-    UC_X86_REG_EDI,
     UC_X86_REG_EDX,
-    UC_X86_REG_EIP,
     UC_X86_REG_ESI,
+    UC_X86_REG_EDI,
+    UC_X86_REG_EBP,
+    UC_X86_REG_EIP,
     UC_X86_REG_ESP,
 )
 
 
-# ==============================================================================
+# ============================================================
 # CONFIGURAÇÃO
-# ==============================================================================
+# ============================================================
 
 MODELO_FASE1 = "openai/gpt-oss-120b"
 MODELO_FASE2 = "qwen/qwen3.8-27b"
 
-CAMINHO_TODOS_BLOCOS = Path(r"candidatos_llm.jsonl")
-CAMINHO_CADEIA_ALVO = Path(r"cadeia_alvo.txt")
-CAMINHO_AMBIENTE = Path(r"ambiente_emulacao.json")
+CAMINHO_TODOS_BLOCOS = Path("candidatos_llm.jsonl")
+CAMINHO_CADEIA_ALVO = Path("cadeia_alvo.txt")
+CAMINHO_AMBIENTE = Path("ambiente_emulacao.json")
 
 ARQUIVO_SAIDA = "resultado_layout_completo.txt"
 
-ESPERA_INICIAL = 10
-ESPERA_MAXIMA = 60
-TENTATIVAS_MAXIMAS = 5
-TEMPO_PROTECAO_COTA = 3
-MAX_REFLEXION_LOOPS = 2
+MAX_TENTATIVAS_LLM = 5
+ESPERA_INICIAL_RETRY = 10
+ESPERA_MAX_RETRY = 60
+TEMPO_PROTECAO_COTA = 10
+
+MAX_REFLEXION_LOOPS = 0
 
 STACK_BASE = 0x10000000
 STACK_SIZE = 0x00100000
+STACK_HEADROOM = 0x2000
 
 PAGE_SIZE = 0x1000
 MAX_INSTRUCOES_EMULACAO = 500
@@ -72,40 +69,36 @@ MAX_INSTRUCOES_EMULACAO = 500
 SENTINEL_ADDRESS = 0xEEEE0000
 
 
-# ==============================================================================
-# REGISTRADORES E ESTRUTURAS BÁSICAS
-# ==============================================================================
+# ============================================================
+# ESTRUTURAS
+# ============================================================
 
-REGISTRADORES_X86 = {
-    "EAX": UC_X86_REG_EAX,
-    "EBX": UC_X86_REG_EBX,
-    "ECX": UC_X86_REG_ECX,
-    "EDX": UC_X86_REG_EDX,
-    "ESI": UC_X86_REG_ESI,
-    "EDI": UC_X86_REG_EDI,
-    "EBP": UC_X86_REG_EBP,
-}
-
-
-@dataclass(frozen=True)
+@dataclass
 class GadgetInfo:
     gadget_id: str
-    address: str
+    address: int
     asm: str
+    semantic: Dict[str, Any] = field(default_factory=dict)
+    control_flow: Dict[str, Any] = field(default_factory=dict)
 
 
-# ==============================================================================
-# TELEMETRIA
-# ==============================================================================
+@dataclass
+class TargetStep:
+    index: int
+    gadget: str
+    stack_data: Dict[str, int]
+    postconditions: Dict[str, Any]
+    requirements: Dict[str, Dict[str, Any]]
+
 
 class TerminationReason(Enum):
-    SUCCESS_SENTINEL = "Término lógico alcançado (Sentinela)"
-    POSTCONDITION_SATISFIED = "Postconditions finais satisfeitas"
-    TIMEOUT_INSTRUCTIONS = "Limite de instruções excedido (Timeout/Loop)"
-    MEM_UNMAPPED_READ = "Leitura em memória não mapeada"
-    MEM_UNMAPPED_WRITE = "Escrita em memória não mapeada"
-    MEM_UNMAPPED_FETCH = "Execução em endereço inválido"
-    EMULATION_ERROR = "Erro interno ou exceção nativa"
+    SUCCESS_SENTINEL = "SUCCESS_SENTINEL"
+    POSTCONDITION_SATISFIED = "POSTCONDITION_SATISFIED"
+    TIMEOUT_INSTRUCTIONS = "TIMEOUT_INSTRUCTIONS"
+    MEM_UNMAPPED_READ = "MEM_UNMAPPED_READ"
+    MEM_UNMAPPED_WRITE = "MEM_UNMAPPED_WRITE"
+    MEM_UNMAPPED_FETCH = "MEM_UNMAPPED_FETCH"
+    EMULATION_ERROR = "EMULATION_ERROR"
 
 
 @dataclass
@@ -122,3244 +115,1677 @@ class InstructionTrace:
     step_index: int
     eip: int
     esp_before: int
-    esp_after: Optional[int] = None
-    eip_after: Optional[int] = None
-    asm_context: str = "Desconhecido"
+    esp_after: int
+    eip_after: Optional[int]
+    asm_context: str
     mem_accesses: List[MemAccess] = field(default_factory=list)
 
 
 @dataclass
 class EmulatorState:
-    trace: List[InstructionTrace] = field(default_factory=list)
-    current_instruction: Optional[InstructionTrace] = None
-    reason: Optional[TerminationReason] = None
-    stack_base: int = 0
-    stack_size: int = 0
-    stack_map_base: int = 0
-    stack_map_size: int = 0
-    gadget_map: Dict[int, str] = field(default_factory=dict)
+    trace: List[InstructionTrace]
+    current_instruction: Optional[InstructionTrace]
+    reason: Optional[TerminationReason]
+    stack_base: int
+    stack_size: int
+    stack_map_start: int
+    stack_map_end: int
+    gadget_map: Dict[int, GadgetInfo]
 
-
-# ==============================================================================
-# SCHEMAS
-# ==============================================================================
-
-SCHEMA_GADGET = {
-    "type": "object",
-    "properties": {
-        "id": {"type": "string"},
-        "address": {"type": "string"},
-        "asm": {"type": "string"},
-    },
-    "required": ["id", "address", "asm"],
-}
-
-
-SCHEMA_FASE1 = {
-    "type": "object",
-    "properties": {
-        "opcoes_equivalentes": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "sequencia_gadgets": {
-                        "type": "array",
-                        "items": SCHEMA_GADGET,
-                    },
-                    "explicacao": {"type": "string"},
-                },
-                "required": ["sequencia_gadgets", "explicacao"],
-            },
-        }
-    },
-    "required": ["opcoes_equivalentes"],
-}
-
-
-# A Fase 2 seleciona IDs.
-# O endereço/assembly será reconstruído deterministicamente pelo código.
-SCHEMA_FASE2 = {
-    "type": "object",
-    "properties": {
-        "passos_selecionados": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "passo_index": {
-                        "type": "integer"
-                    },
-                    "sequencia_escolhida": {
-                        "type": "array",
-                        "items": {
-                            "type": "string"
-                        }
-                    }
-                },
-                "required": [
-                    "passo_index",
-                    "sequencia_escolhida"
-                ]
-            }
-        },
-        "analise_efeitos_colaterais": {
-            "type": "string"
-        },
-        "layout_completo_pilha": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "slot": {"type": "integer"},
-                    "passo_origem": {"type": "integer"},
-                    "tipo": {"type": "string", "enum": ["GADGET_ADDR", "STACK_DATA", "PADDING_DUMMY"]},
-                    "valor_hex": {"type": "string"},
-                    "gadget_id": {"type": "string"}
-                },
-                "required": ["slot", "tipo", "valor_hex"]
-            }
-        }
-    },
-    "required": [
-        "passos_selecionados",
-        "analise_efeitos_colaterais",
-        "layout_completo_pilha"
-    ]
-}
-
-
-# ==============================================================================
-# PROMPTS
-# ==============================================================================
-
-INSTRUCAO_SISTEMA_FASE1 = """
-Você é um especialista em análise semântica de código x86 32-bit.
-
-Sua tarefa é encontrar sequências de candidatos que sejam semanticamente
-equivalentes ao bloco alvo, considerando a transformação do estado da
-máquina causada pela execução da sequência.
-
-IMPORTANTE:
-
-Uma sequência NÃO é equivalente apenas porque consegue satisfazer a
-POSTCONDITION final.
-
-Para considerar uma sequência equivalente, compare obrigatoriamente:
-
-1. REGISTRADORES:
-   - registradores escritos;
-   - valores produzidos nesses registradores;
-   - registradores preservados;
-   - dependências entre registradores.
-
-2. PILHA:
-   - valor de ESP antes e depois;
-   - quantidade de bytes consumidos;
-   - quantidade de bytes produzidos;
-   - PUSH, POP, RET, RET N e instruções que modificam ESP;
-   - posição relativa dos dados na pilha.
-
-3. MEMÓRIA:
-   - leituras relevantes;
-   - escritas relevantes;
-   - endereço das escritas;
-   - quantidade de DWORDs/bytes escritos;
-   - origem dos valores escritos.
-
-4. CONTROLE DE FLUXO:
-   - valor final de EIP;
-   - origem do novo EIP;
-   - comportamento de RET/RETN/RET N;
-   - existência de saltos ou retornos indiretos.
-
-5. FLAGS:
-   - flags alteradas quando forem relevantes para a continuação
-     da execução.
-
-6. EFEITOS COLATERAIS:
-   - qualquer alteração observável no estado da máquina deve ser
-     considerada;
-   - não presuma que um efeito colateral é irrelevante apenas porque
-     uma POSTCONDITION final continua satisfeita.
-
-REGRA FUNDAMENTAL DE EQUIVALÊNCIA:
-
-A sequência candidata deve produzir uma transformação de estado
-compatível com o bloco alvo.
-
-NÃO considere equivalente uma sequência que apenas reproduza uma
-postcondition enquanto produz efeitos colaterais incompatíveis.
-
-Exemplo:
-
-Alvo:
-PUSHAD ; RETN
-
-Candidato:
-PUSH EDI ; RET
-
-Mesmo que ambos possam produzir EIP == EDI, eles NÃO são equivalentes
-porque PUSHAD modifica a memória da pilha de forma diferente de PUSH EDI.
-
-Outro exemplo:
-
-Alvo:
-POP EAX ; RET
-
-Candidato:
-MOV EAX, [ESP] ; RET
-
-Não assuma equivalência automaticamente: POP modifica ESP de forma
-específica e a sequência candidata deve reproduzir exatamente os efeitos
-observáveis relevantes.
-
-EFEITOS POSTERIORES:
-
-NÃO aceite "compensação posterior" como justificativa para declarar dois
-blocos equivalentes.
-
-A equivalência da Fase 1 é local ao bloco/seqüência analisado.
-
-REGRAS DE IDENTIDADE:
-
-- Use exclusivamente candidatos fornecidos.
-- Nunca invente IDs.
-- Nunca altere id, address ou asm.
-- Cada gadget retornado deve existir literalmente no catálogo.
-- Não substitua um gadget por sua descrição abstrata.
-
-Quando houver qualquer diferença semântica relevante entre alvo e
-candidato, rejeite o candidato.
-
-Se nenhum candidato for semanticamente equivalente, retorne:
-
-{
-  "opcoes_equivalentes": []
-}
-
-Sua resposta deve ser exclusivamente um objeto JSON válido.
-"""
-
-
-def construir_prompt_fase1(
-    gadget_especificacao: str,
-    gadgets_disponiveis: str,
-) -> str:
-
-    return f"""
-CONTEXTO DE ANÁLISE ESTÁTICA x86 32-bit:
-
-BLOCO ALVO:
-
-{gadget_especificacao}
-
-CANDIDATOS DISPONÍVEIS:
-
-{gadgets_disponiveis}
-
-CRITÉRIO DE EQUIVALÊNCIA:
-
-A tarefa NÃO é encontrar uma sequência que simplesmente satisfaça
-a POSTCONDITION do bloco alvo.
-
-A sequência candidata deve reproduzir, de forma semanticamente
-compatível, os efeitos relevantes do bloco alvo.
-
-Antes de aceitar um candidato, compare:
-
-- EIP / transferência de controle;
-- ESP e transformação da pilha;
-- registradores escritos e preservados;
-- leituras de memória;
-- escritas de memória;
-- quantidade e posição relativa das escritas na stack;
-- consumo/produção de stack;
-- RET / RETN / RET N;
-- alterações de FLAGS relevantes;
-- dependências entre operações.
-
-Uma diferença em qualquer um desses aspectos pode tornar o candidato
-NÃO EQUIVALENTE.
-
-A POSTCONDITION é um requisito necessário, mas NÃO é suficiente para
-estabelecer equivalência.
-
-NÃO use raciocínio do tipo:
-
-"ambos satisfazem EIP == X, portanto são equivalentes".
-
-Esse raciocínio é inválido.
-
-Também é inválido considerar um efeito colateral irrelevante apenas
-porque ele poderia ser compensado por gadgets posteriores.
-
-A equivalência deve ser julgada localmente para o bloco analisado.
-
-Exemplo obrigatório:
-
-Alvo:
-PUSHAD ; RETN
-
-Candidato:
-PUSH EDI ; RET
-
-=> REJEITAR.
-
-Motivo: apesar de ambos poderem resultar em EIP derivado de EDI,
-PUSHAD modifica a stack/memória de maneira diferente.
-
-REGRAS:
-
-1. Use exclusivamente os candidatos fornecidos.
-2. Identifique no máximo 3 opções.
-3. Uma opção só pode ser retornada se for semanticamente equivalente.
-4. Não invente endereços.
-5. Não altere strings de assembly.
-6. Não crie gadgets inexistentes.
-7. Preserve exatamente id, address e asm.
-8. Se houver dúvida relevante sobre equivalência, rejeite o candidato.
-
-A identidade do gadget é definida pelo catálogo.
-Não substitua a identidade física de um gadget por uma representação
-abstrata equivalente.
-
-"""
-
-INSTRUCAO_SISTEMA_FASE2 = """
-Você é um construtor de layout de pilha x86 32-bit (ROP Chain).
-
-Sua tarefa é selecionar as sequências da Fase 1 E construir o layout
-físico da memória da pilha para a execução da cadeia.
-
-O layout da pilha deve ser uma lista de slots ordenados.
-Para cada slot, você deve definir o tipo:
-- "GADGET_ADDR": Para colocar o endereço do gadget selecionado.
-- "STACK_DATA": Para valores consumidos por POPs.
-- "PADDING_DUMMY": Para lixo/espaço consumido por offsets (RET N, compensações).
-
-EXEMPLO DE COMO VOCÊ DEVE PREENCHER O LAYOUT DA PILHA:
-[
-  {
-    "slot": 0,
-    "passo_origem": 1,
-    "tipo": "GADGET_ADDR",
-    "valor_hex": "0x10004000",
-    "gadget_id": "GTEST_POP_EAX"
-  },
-  {
-    "slot": 1,
-    "passo_origem": 1,
-    "tipo": "STACK_DATA",
-    "valor_hex": "0x11111111"
-  }
-]
-
-REGRAS CRÍTICAS PARA O LAYOUT:
-1. NUNCA retorne um "layout_completo_pilha" vazio. Ele deve conter no mínimo os "GADGET_ADDR".
-2. Lembre-se que instruções como PUSHAD, PUSH e POP alteram o ESP dinamicamente. Se um gadget altera o ESP (ex: PUSHAD subtrai 32 bytes), o próximo GADGET_ADDR ou STACK_DATA exigirá compensações matemáticas severas com PADDING_DUMMY ou apontará para endereços fora da sequência normal. 
-
-Sua resposta deve ser estritamente em JSON.
-"""
-
-
-def construir_prompt_fase2(
-    contexto_compacto: List[dict],
-    postcondicoes_alvo: Dict[str, int],
-) -> str:
-
-    contexto_json = json.dumps(
-        contexto_compacto,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-
-    if postcondicoes_alvo:
-        postcondicoes_texto = "\n".join(
-            f"{reg} == 0x{valor:08x}"
-            for reg, valor in sorted(postcondicoes_alvo.items())
-        )
-    else:
-        postcondicoes_texto = (
-            "(nenhuma postcondition numérica)"
-        )
-
-    return f"""
-CONTEXTO x86 32-bit:
-
-POSTCONDIÇÕES FINAIS:
-
-{postcondicoes_texto}
-
-OPÇÕES POR PASSO:
-
-{contexto_json}
-
-TAREFA:
-1. Escolha uma sequência válida para cada passo.
-2. Construa o "layout_completo_pilha".
-
-A chave "analise_efeitos_colaterais" deve ter no MÁXIMO 2 frases. Seja conciso para não estourar o limite de tokens.
-
-Responda somente com um JSON válido contendo estritamente: passos_selecionados, analise_efeitos_colaterais, layout_completo_pilha.
-"""
-
-
-# ==============================================================================
-# AMBIENTE DE EMULAÇÃO
-# ==============================================================================
 
 @dataclass
 class EmulationEnvironment:
-    initial_registers: Dict[str, int] = field(default_factory=dict)
-    memory_values: Dict[int, int] = field(default_factory=dict)
+    initial_registers: Dict[str, int]
+    memory: Dict[int, int]
     stack_base: int = STACK_BASE
     stack_size: int = STACK_SIZE
-    stack_headroom: int = 0x2000
-
-    @classmethod
-    def from_json(cls, caminho: Path) -> "EmulationEnvironment":
-
-        with open(caminho, "r", encoding="utf-8") as arquivo:
-            dados = json.load(arquivo)
-
-        registers = {
-            nome.upper(): parse_uint32(valor)
-            for nome, valor in dados.get("initial_registers", {}).items()
-        }
-
-        memory = {
-            parse_uint32(endereco): parse_uint32(valor)
-            for endereco, valor in dados.get("memory", {}).items()
-        }
-
-        return cls(
-            initial_registers=registers,
-            memory_values=memory,
-            stack_base=parse_uint32(
-                dados.get("stack_base", STACK_BASE)
-            ),
-            stack_size=parse_uint32(
-                dados.get("stack_size", STACK_SIZE)
-            ),
-            stack_headroom=parse_uint32(
-                dados.get("stack_headroom", 0x2000)
-            ),
-        )
+    stack_headroom: int = STACK_HEADROOM
 
 
-def parse_uint32(valor) -> int:
+# ============================================================
+# UTILITÁRIOS
+# ============================================================
 
-    if isinstance(valor, int):
-        return valor & 0xFFFFFFFF
+def parse_uint32(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError("boolean não é uint32")
 
-    if isinstance(valor, str):
+    if isinstance(value, int):
+        return value & 0xFFFFFFFF
 
-        valor = valor.strip()
-
-        if valor.lower().startswith("0x"):
-            return int(valor, 16) & 0xFFFFFFFF
-
-        return int(valor, 10) & 0xFFFFFFFF
-
-    raise ValueError(
-        f"Valor inteiro inválido: {valor!r}"
-    )
-
-
-# ==============================================================================
-# API GROQ
-# ==============================================================================
-
-def criar_cliente_groq() -> Groq:
-
-    api_key = os.environ.get("GROQ_API_KEY")
-
-    if not api_key:
-        raise SystemExit(
-            "Erro: Variável GROQ_API_KEY não definida no ambiente."
-        )
-
-    print("[*] Cliente Groq conectado com sucesso.")
-
-    return Groq(api_key=api_key)
-
-
-def executar_chamada_llm(
-    cliente: Groq,
-    modelo: str,
-    prompt: str,
-    schema_json: dict,
-    instrucao_sistema: str,
-    max_tokens_saida: int = 1000,
-) -> str:
-
-    prompt_completo = (
-        f"{prompt}\n\n"
-        "SUA RESPOSTA DEVE SER ESTRITAMENTE UM JSON VÁLIDO.\n\n"
-        f"{json.dumps(schema_json, separators=(',', ':'), ensure_ascii=False)}"
-    )
-
-    espera = ESPERA_INICIAL
-
-    for tentativa in range(1, TENTATIVAS_MAXIMAS + 1):
-
+    if isinstance(value, str):
+        texto = value.strip()
+        if not texto:
+            raise ValueError("valor vazio")
         try:
+            if texto.lower().startswith("0x"):
+                return int(texto, 16) & 0xFFFFFFFF
+            return int(texto, 10) & 0xFFFFFFFF
+        except ValueError as exc:
+            raise ValueError(f"valor uint32 inválido: {value!r}") from exc
 
-            parametros = {
-                "model": modelo,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": instrucao_sistema,
-                    },
-                    {
-                        "role": "user",
-                        "content": prompt_completo,
-                    },
-                ],
-                "temperature": 0.0,
-                "max_tokens": max_tokens_saida,
-                "response_format": {
-                    "type": "json_object"
-                },
-            }
-
-            response = cliente.chat.completions.create(
-                **parametros
-            )
-
-            mensagem = response.choices[0].message
-
-            conteudo = (
-                mensagem.content
-                or getattr(
-                    mensagem,
-                    "reasoning_content",
-                    "",
-                )
-            )
-
-            if not conteudo or not conteudo.strip():
-                raise ValueError(
-                    "Resposta retornada veio vazia."
-                )
-
-            return conteudo
-
-        except RateLimitError as erro:
-            mensagem_api = erro.message if hasattr(erro, 'message') else str(erro)
-            
-            print(
-                f"\n[Rate Limit] A API recusou a chamada. Motivo exato:\n"
-                f"-> {mensagem_api}\n"
-                f"Tentativa {tentativa}/{TENTATIVAS_MAXIMAS}. Aguardando {espera}s..."
-            )
-
-            time.sleep(espera)
-
-            espera = min(
-                espera * 2,
-                ESPERA_MAXIMA,
-            )
-
-        except Exception as erro:
-
-            print(
-                f"[Erro LLM] Tentativa {tentativa}/"
-                f"{TENTATIVAS_MAXIMAS}: {erro}"
-            )
-
-            if tentativa < TENTATIVAS_MAXIMAS:
-                time.sleep(espera)
-
-    raise RuntimeError(
-        "Falha persistente após tentativas."
-    )
+    raise ValueError(f"tipo não suportado para uint32: {type(value).__name__}")
 
 
-# ==============================================================================
-# UTILITÁRIOS DE TEXTO / JSON
-# ==============================================================================
-
-def sanitizar_texto_assembly(texto: str) -> str:
-
-    texto = re.sub(
-        r"#.*$",
-        "",
-        texto,
-        flags=re.MULTILINE,
-    )
-
-    texto = re.sub(
-        r"//.*$",
-        "",
-        texto,
-        flags=re.MULTILINE,
-    )
-
-    texto = re.sub(
-        r"\[source:[^\]]+\]",
-        "",
-        texto,
-        flags=re.IGNORECASE,
-    )
-
-    return texto
+def hex32(value: int) -> str:
+    return f"0x{value & 0xFFFFFFFF:08x}"
 
 
-def extrair_json_valido(texto_resposta: str) -> dict:
+def normalizar_asm(text: str) -> str:
+    text = str(text).strip()
+    text = re.sub(r"\s+", " ", text)
+    return text
 
-    texto_limpo = texto_resposta.strip()
 
-    match = re.search(
-        r"```(?:json)?\s*(.*?)```",
-        texto_limpo,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
+def extrair_json_valido(content: str) -> Any:
+    text = content.strip()
 
-    if match:
-        texto_limpo = match.group(1).strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
 
     try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
 
-        dados = json.loads(texto_limpo)
+    start = text.find("{")
+    end = text.rfind("}")
 
-        if isinstance(dados, str):
-            dados = json.loads(dados)
+    if start >= 0 and end > start:
+        try:
+            return json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            pass
 
-        if not isinstance(dados, dict):
-            raise ValueError(
-                "JSON retornado não é um objeto."
-            )
+    start = text.find("[")
+    end = text.rfind("]")
 
-        return dados
+    if start >= 0 and end > start:
+        try:
+            return json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            pass
 
-    except Exception:
+    raise ValueError("Não foi possível extrair JSON válido.")
 
-        inicio = texto_limpo.find("{")
-        fim = texto_limpo.rfind("}")
 
-        if inicio != -1 and fim != -1:
+# ============================================================
+# AMBIENTE
+# ============================================================
 
-            dados = json.loads(
-                texto_limpo[
-                    inicio:fim + 1
-                ]
-            )
+def carregar_ambiente(path: Path) -> EmulationEnvironment:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    raw_registers = data.get("initial_registers", {})
+    initial_registers = {
+        reg: parse_uint32(raw_registers.get(reg, 0))
+        for reg in ("EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP")
+    }
 
-            if isinstance(dados, str):
-                dados = json.loads(dados)
+    memory = {
+        parse_uint32(addr): parse_uint32(value)
+        for addr, value in data.get("memory", {}).items()
+    }
 
-            if not isinstance(dados, dict):
-                raise ValueError(
-                    "JSON extraído não é um objeto."
-                )
-
-            return dados
-
-    raise ValueError(
-        "Conversão JSON falhou."
+    return EmulationEnvironment(
+        initial_registers=initial_registers,
+        memory=memory,
+        stack_base=parse_uint32(data.get("stack_base", STACK_BASE)),
+        stack_size=parse_uint32(data.get("stack_size", STACK_SIZE)),
+        stack_headroom=STACK_HEADROOM,
     )
 
 
-# ==============================================================================
-# CARREGAMENTO DO CATÁLOGO
-# ==============================================================================
+# ============================================================
+# PARSER DA CADEIA ALVO
+# ============================================================
+
+def extrair_target_steps(path: Path) -> List[TargetStep]:
+    text = path.read_text(encoding="utf-8")
+    matches = list(re.finditer(r"(?m)^\[(\d+)\]\s*$", text))
+
+    if not matches:
+        raise ValueError("Nenhum passo encontrado em cadeia_alvo.txt.")
+
+    steps = []
+
+    for pos, match in enumerate(matches):
+        index = int(match.group(1))
+        start = match.end()
+        end = matches[pos + 1].start() if pos + 1 < len(matches) else len(text)
+        block = text[start:end]
+
+        gadget_match = re.search(
+            r"GADGET:\s*\n(.*?)(?=\nSTACK DATA:|\nPOSTCONDITION:|\Z)",
+            block,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if not gadget_match:
+            raise ValueError(f"Passo {index}: GADGET não encontrado.")
+        gadget = normalizar_asm(gadget_match.group(1))
+
+        stack_data = {}
+        stack_match = re.search(
+            r"STACK DATA:\s*\n(.*?)(?=\nPOSTCONDITION:|\Z)",
+            block,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if stack_match:
+            for line in stack_match.group(1).splitlines():
+                data_match = re.match(r"\s*([A-Za-z0-9_]+)\s*<-\s*(0x[0-9A-Fa-f]+|\d+)\s*$", line)
+                if data_match:
+                    reg = data_match.group(1).upper()
+                    stack_data[reg] = parse_uint32(data_match.group(2))
+
+        postconditions = {}
+        post_match = re.search(
+            r"POSTCONDITION:\s*\n(.*?)(?=\n\s*\n|\Z)",
+            block,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if post_match:
+            for line in post_match.group(1).splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                concrete_match = re.fullmatch(r"([A-Za-z0-9_]+)\s*==\s*(0x[0-9A-Fa-f]+|\d+)", line)
+                if concrete_match:
+                    reg = concrete_match.group(1).upper()
+                    postconditions[reg] = parse_uint32(concrete_match.group(2))
+                else:
+                    key = f"relation_{len(postconditions)}"
+                    postconditions[key] = line
+
+        requirements = {}
+        for reg, value in stack_data.items():
+            requirements[reg] = {
+                "expression": "STACK[0]",
+                "origin": "STACK",
+                "concrete_value": hex32(value),
+            }
+
+        steps.append(
+            TargetStep(
+                index=index,
+                gadget=gadget,
+                stack_data=stack_data,
+                postconditions=postconditions,
+                requirements=requirements,
+            )
+        )
+
+    steps.sort(key=lambda step: step.index)
+    return steps
+
+
+# ============================================================
+# CATÁLOGO
+# ============================================================
 
 def carregar_catalogo(
-    caminho: Path,
-) -> Tuple[
-    Dict[int, str],
-    Dict[str, str],
-    Dict[str, GadgetInfo],
-]:
+    path: Path,
+) -> Tuple[Dict[int, List[str]], Dict[str, GadgetInfo], Dict[int, GadgetInfo]]:
 
-    with open(
-        caminho,
-        "r",
-        encoding="utf-8",
-    ) as arquivo:
-        conteudo = arquivo.read()
+    candidates_by_step = {}
+    gadget_by_id = {}
+    gadget_by_address = {}
 
-    if not conteudo.strip():
-        raise ValueError(
-            "Catálogo vazio."
-        )
-
+    text = path.read_text(encoding="utf-8")
     decoder = json.JSONDecoder()
+    pos = 0
 
-    objetos = []
-    posicao = 0
-
-    while posicao < len(conteudo):
-
-        while (
-            posicao < len(conteudo)
-            and conteudo[posicao].isspace()
-        ):
-            posicao += 1
-
-        if posicao >= len(conteudo):
+    while pos < len(text):
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text):
             break
 
-        objeto, posicao = decoder.raw_decode(
-            conteudo,
-            posicao,
-        )
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"JSON inválido no catálogo na posição {pos}") from exc
 
-        objetos.append(objeto)
+        pos = end
 
-    candidatos_temporarios: Dict[
-        int,
-        List[str]
-    ] = {}
+        target = obj.get("target", {})
+        candidate = obj.get("candidate", {})
 
-    mapa_gadgets: Dict[
-        str,
-        str
-    ] = {}
-
-    gadgets_por_id: Dict[
-        str,
-        GadgetInfo
-    ] = {}
-
-    for obj in objetos:
-
-        if not isinstance(obj, dict):
+        if "index" not in target:
             continue
 
-        if not isinstance(
-            obj.get("target"),
-            dict,
-        ):
-            continue
-
-        if not isinstance(
-            obj.get("candidate"),
-            dict,
-        ):
-            continue
-
-        target = obj["target"]
-        candidate = obj["candidate"]
-
-        gadget_id = str(
-            candidate.get(
-                "id",
-                ""
-            )
-        ).strip()
+        step_index = int(target["index"])
+        gadget_id = str(candidate.get("id", "")).strip()
 
         if not gadget_id:
             continue
 
-        passo_index = target.get(
-            "index"
-        )
+        address = parse_uint32(candidate.get("address", 0))
+        asm = normalizar_asm(candidate.get("asm", ""))
+        semantic = candidate.get("semantic", {})
+        control_flow = candidate.get("control_flow", {})
 
-        if isinstance(
-            passo_index,
-            str,
-        ):
-
-            try:
-                passo_index = int(
-                    passo_index,
-                    0,
-                )
-
-            except ValueError:
-                continue
-
-        if (
-            not isinstance(
-                passo_index,
-                int,
-            )
-            or isinstance(
-                passo_index,
-                bool,
-            )
-        ):
-            continue
-
-        try:
-
-            endereco_int = parse_uint32(
-                candidate.get(
-                    "address"
-                )
-            )
-
-        except Exception:
-            continue
-
-        endereco_normalizado = (
-            f"0x{endereco_int:08x}"
-        )
-
-        instrucoes = str(
-            candidate.get(
-                "asm",
-                ""
-            )
-        ).strip()
-
-        if not instrucoes:
-            continue
-
-        g_info = GadgetInfo(
+        info = GadgetInfo(
             gadget_id=gadget_id,
-            address=endereco_normalizado,
-            asm=instrucoes,
+            address=address,
+            asm=asm,
+            semantic=semantic,
+            control_flow=control_flow,
         )
 
-        gadgets_por_id[gadget_id] = g_info
+        gadget_by_id[gadget_id] = info
+        gadget_by_address[address] = info
 
-        mapa_gadgets[
-            endereco_normalizado
-        ] = instrucoes
-
-        candidatos_temporarios.setdefault(
-            passo_index,
-            [],
-        ).append(
-            f"{gadget_id} | "
-            f"{endereco_normalizado} | "
-            f"{instrucoes}"
+        candidates_by_step.setdefault(step_index, []).append(
+            f"{gadget_id} | {hex32(address)} | {asm}"
         )
 
-    candidatos_por_passo = {
-        passo: "\n".join(linhas)
-        for passo, linhas
-        in sorted(
-            candidatos_temporarios.items()
-        )
-    }
-
-    return (
-        candidatos_por_passo,
-        mapa_gadgets,
-        gadgets_por_id,
-    )
+    return (candidates_by_step, gadget_by_id, gadget_by_address)
 
 
-def extrair_ids_candidatos(
-    candidatos_texto: str,
-) -> Set[str]:
+# ============================================================
+# LLM
+# ============================================================
 
-    ids = set()
+def executar_chamada_llm(
+    client: Groq,
+    modelo: str,
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int,
+) -> Dict[str, Any]:
 
-    for linha in candidatos_texto.splitlines():
+    ultimo_erro = None
+    espera = ESPERA_INICIAL_RETRY
 
-        linha = linha.strip()
-
-        if not linha:
-            continue
-
-        partes = [
-            parte.strip()
-            for parte
-            in linha.split(
-                "|",
-                2,
+    for tentativa in range(1, MAX_TENTATIVAS_LLM + 1):
+        try:
+            response = client.chat.completions.create(
+                model=modelo,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0,
+                max_tokens=max_tokens,
+                response_format={"type": "json_object"},
             )
-        ]
 
-        if partes and partes[0]:
-            ids.add(partes[0])
+            usage = getattr(response, "usage", None)
+            if usage:
+                print("\n=== CONSUMO DA CHAMADA LLM ===")
+                print(f"Prompt tokens: {getattr(usage, 'prompt_tokens', '?')}")
+                print(f"Completion tokens: {getattr(usage, 'completion_tokens', '?')}")
+                print(f"Total tokens: {getattr(usage, 'total_tokens', '?')}")
 
-    return ids
+            content = response.choices[0].message.content or ""
+            print(f"[LLM] Modelo: {modelo}")
+            print(f"[LLM] Caracteres de saída: {len(content)}")
 
+            if not content.strip():
+                raise ValueError("LLM retornou resposta vazia.")
 
-# ==============================================================================
-# CARREGAMENTO DA CADEIA
-# ==============================================================================
+            return extrair_json_valido(content)
 
-def carregar_cadeia_alvo(
-    caminho: Path,
-) -> List[str]:
+        except RateLimitError as exc:
+            ultimo_erro = exc
+            text = str(exc).lower()
 
-    with open(
-        caminho,
-        "r",
-        encoding="utf-8",
-    ) as arquivo:
+            if "tokens per day" in text or "tpd" in text:
+                raise RuntimeError("Cota diária de tokens atingida.") from exc
 
-        conteudo = sanitizar_texto_assembly(
-            arquivo.read()
-        )
+            if tentativa >= MAX_TENTATIVAS_LLM:
+                break
+            print(f"[Erro LLM] Rate limit {tentativa}/{MAX_TENTATIVAS_LLM}; aguardando {espera}s...")
+            time.sleep(espera)
+            espera = min(espera * 2, ESPERA_MAX_RETRY)
 
-    blocos = re.split(
-        r"(?=^\[\d+\]\s*$)",
-        conteudo,
-        flags=re.MULTILINE,
-    )
+        except Exception as exc:
+            ultimo_erro = exc
+            if tentativa >= MAX_TENTATIVAS_LLM:
+                break
+            print(f"[Erro LLM] Tentativa {tentativa}/{MAX_TENTATIVAS_LLM}: {exc}")
+            time.sleep(espera)
+            espera = min(espera * 2, ESPERA_MAX_RETRY)
 
-    resultado = []
-
-    for bloco in blocos:
-
-        bloco = bloco.strip()
-
-        if bloco:
-            resultado.append(bloco)
-
-    return resultado
+    raise RuntimeError(f"Falha na chamada LLM: {ultimo_erro}")
 
 
-def extrair_postconditions(
-    cadeia_alvo: List[str],
-) -> Dict[str, int]:
+# ============================================================
+# FASE 1
+# ============================================================
 
-    resultado: Dict[str, int] = {}
+SYSTEM_FASE1 = """
+Você é um especialista em análise semântica de gadgets x86 32-bit.
 
-    regex = re.compile(
-        r"POSTCONDITION:\s*"
-        r"\n?\s*"
-        r"([A-Za-z0-9]+)"
-        r"\s*==\s*"
-        r"(0x[0-9a-fA-F]+)",
-        flags=re.IGNORECASE,
-    )
+Selecione no máximo 3 sequências de gadgets entre os candidatos
+fornecidos que sejam semanticamente equivalentes ao bloco alvo.
 
-    for bloco in cadeia_alvo:
+Considere:
+- registradores escritos e preservados;
+- dependências;
+- fluxo de dados;
+- ESP;
+- bytes consumidos/produzidos na pilha;
+- POP;
+- PUSH;
+- PUSHAD/PUSHAL;
+- RET;
+- RET N;
+- leituras e escritas de memória;
+- origem e endereço dos acessos;
+- EIP;
+- fluxo de controle;
+- flags;
+- efeitos colaterais observáveis.
 
-        match = regex.search(bloco)
+Uma postcondition isolada não é suficiente.
+Não assuma compensação posterior.
+Não invente gadgets, IDs, endereços ou assembly.
+Use somente candidatos fornecidos.
 
-        if not match:
-            continue
+FORMATO OBRIGATÓRIO DE RESPOSTA (JSON):
+{
+  "opcoes_equivalentes": [
+    {
+      "sequencia_gadgets": [
+        { "id": "G0010034" }
+      ],
+      "explicacao": "Breve justificativa"
+    }
+  ]
+}
 
-        registrador = (
-            match.group(1)
-            .upper()
-        )
+Se não houver equivalente, retorne:
+{
+  "opcoes_equivalentes": []
+}
+"""
 
-        valor = int(
-            match.group(2),
-            16,
-        ) & 0xFFFFFFFF
-
-        # Caso apareça mais de uma postcondition
-        # numérica para o mesmo registrador ao longo
-        # da cadeia, prevalece a última.
-        resultado[registrador] = valor
-
-    return resultado
-
-
-def validar_arquivos_entrada(
-    incluir_ambiente: bool = True,
-) -> None:
-
-    if not CAMINHO_TODOS_BLOCOS.exists():
-        raise FileNotFoundError(
-            f"Arquivo não encontrado: "
-            f"{CAMINHO_TODOS_BLOCOS}"
-        )
-
-    if not CAMINHO_CADEIA_ALVO.exists():
-        raise FileNotFoundError(
-            f"Arquivo não encontrado: "
-            f"{CAMINHO_CADEIA_ALVO}"
-        )
-
-    if (
-        incluir_ambiente
-        and not CAMINHO_AMBIENTE.exists()
-    ):
-        raise FileNotFoundError(
-            f"Ambiente ausente: "
-            f"{CAMINHO_AMBIENTE}"
-        )
-
-
-# ==============================================================================
-# NORMALIZAÇÃO / BLINDAGEM DA FASE 1
-# ==============================================================================
 
 def normalizar_opcoes_fase1(
-    resposta_opcoes: List[dict],
-    candidatos_do_passo: str,
-    gadgets_por_id: Dict[str, GadgetInfo],
-) -> List[dict]:
+    raw: Any,
+    step_index: int,
+    candidatos_texto: List[str],
+    gadget_by_id: Dict[str, GadgetInfo],
+) -> List[Dict[str, Any]]:
 
-    ids_validos_no_passo = extrair_ids_candidatos(
-        candidatos_do_passo
-    )
+    if not isinstance(raw, dict):
+        return []
 
-    opcoes_normalizadas = []
+    opcoes = raw.get("opcoes_equivalentes", [])
+    if not isinstance(opcoes, list):
+        return []
 
-    for opcao in resposta_opcoes:
+    ids_permitidos = set()
+    for line in candidatos_texto:
+        gadget_id = line.split("|", 1)[0].strip()
+        ids_permitidos.add(gadget_id)
 
-        if not isinstance(
-            opcao,
-            dict,
-        ):
+    result = []
+    for opcao in opcoes[:3]:
+        if not isinstance(opcao, dict):
             continue
 
-        sequencia = opcao.get(
-            "sequencia_gadgets",
-            [],
-        )
-
-        if not isinstance(
-            sequencia,
-            list,
-        ):
+        seq = opcao.get("sequencia_gadgets", [])
+        if not isinstance(seq, list) or not seq:
             continue
 
-        nova_sequencia = []
-        invalida = False
-
-        for gadget in sequencia:
-
-            if not isinstance(
-                gadget,
-                dict,
-            ):
-                invalida = True
+        normalized = []
+        valido = True
+        for item in seq:
+            if not isinstance(item, dict):
+                valido = False
                 break
 
-            gadget_id = gadget.get("id")
-
-            if not isinstance(
-                gadget_id,
-                str,
-            ):
-                invalida = True
+            gadget_id = str(item.get("id", "")).strip()
+            if gadget_id not in ids_permitidos:
+                valido = False
                 break
 
-            gadget_id = gadget_id.strip()
-
-            # O ID precisa existir NO PASSO atual.
-            if gadget_id not in ids_validos_no_passo:
-                invalida = True
-                break
-
-            # O ID precisa existir no catálogo global.
-            info = gadgets_por_id.get(
-                gadget_id
-            )
-
+            info = gadget_by_id.get(gadget_id)
             if info is None:
-                invalida = True
+                valido = False
                 break
 
-            # Blindagem:
-            # ignoramos address/asm enviados pelo LLM
-            # e reconstruímos a partir do catálogo.
-            nova_sequencia.append(
-                {
-                    "id": info.gadget_id,
-                    "address": info.address,
-                    "asm": info.asm,
-                }
-            )
+            normalized.append({
+                "id": info.gadget_id,
+                "address": hex32(info.address),
+                "asm": info.asm,
+            })
 
-        if invalida or not nova_sequencia:
-            continue
+        if valido and normalized:
+            result.append({
+                "sequencia_gadgets": normalized,
+                "explicacao": str(opcao.get("explicacao", "")),
+            })
 
-        opcoes_normalizadas.append(
-            {
-                "sequencia_gadgets": nova_sequencia,
-                "explicacao": str(
-                    opcao.get(
-                        "explicacao",
-                        ""
-                    )
-                ),
-            }
-        )
+    return result
 
-        if len(opcoes_normalizadas) >= 3:
-            break
-
-    return opcoes_normalizadas
-
-
-# ==============================================================================
-# FASE 1
-# ==============================================================================
 
 def executar_fase1(
-    cliente: Groq,
-    cadeia_original: List[str],
-    candidatos_por_passo: Dict[int, str],
-    gadgets_por_id: Dict[str, GadgetInfo],
-) -> Dict[int, List[dict]]:
+    client: Groq,
+    steps: List[TargetStep],
+    candidates_by_step: Dict[int, List[str]],
+    gadget_by_id: Dict[str, GadgetInfo],
+) -> Dict[int, List[Dict[str, Any]]]:
 
-    print(
-        "\n--- FASE 1: BUSCA DE "
-        "EQUIVALÊNCIA SEMÂNTICA ---"
-    )
+    cache_blocos = {}
 
-    cache_blocos: Dict[
-        int,
-        List[dict]
-    ] = {}
+    for pos, step in enumerate(steps, start=1):
+        candidatos = candidates_by_step.get(step.index, [])
+        print(f"\nPasso [{pos}/{len(steps)}]: {step.gadget}")
 
-    for indice, gadget_especificacao in enumerate(
-        cadeia_original
-    ):
+        if not candidatos:
+            cache_blocos[step.index] = []
+            print("  Nenhum candidato.")
+            continue
 
-        passo_index = indice + 1
+        user_prompt = f"""
+BLOCO ALVO — PASSO {step.index}
 
-        candidatos_texto = (
-            candidatos_por_passo.get(
-                passo_index,
-                "",
-            )
+GADGET:
+{step.gadget}
+
+STACK DATA:
+{json.dumps(step.stack_data, indent=2, ensure_ascii=False)}
+
+POSTCONDITIONS:
+{json.dumps(step.postconditions, indent=2, ensure_ascii=False)}
+
+CANDIDATOS:
+{chr(10).join(candidatos)}
+
+Retorne somente JSON.
+"""
+
+        raw = executar_chamada_llm(
+            client=client,
+            modelo=MODELO_FASE1,
+            system_prompt=SYSTEM_FASE1,
+            user_prompt=user_prompt,
+            max_tokens=1800,
         )
 
-        prompt = construir_prompt_fase1(
-            gadget_especificacao,
-            candidatos_texto,
+        normalized = normalizar_opcoes_fase1(
+            raw=raw,
+            step_index=step.index,
+            candidatos_texto=candidatos,
+            gadget_by_id=gadget_by_id,
         )
 
-        try:
+        cache_blocos[step.index] = normalized
+        print(f"Passo [{pos}/{len(steps)}]: {len(normalized)} opções válidas após normalização.")
 
-            res = executar_chamada_llm(
-                cliente,
-                MODELO_FASE1,
-                prompt,
-                SCHEMA_FASE1,
-                INSTRUCAO_SISTEMA_FASE1,
-                1800,
-            )
-
-            dados = extrair_json_valido(
-                res
-            )
-
-            opcoes_brutas = dados.get(
-                "opcoes_equivalentes",
-                [],
-            )
-
-            opcoes_normalizadas = (
-                normalizar_opcoes_fase1(
-                    opcoes_brutas,
-                    candidatos_texto,
-                    gadgets_por_id,
-                )
-            )
-
-            cache_blocos[
-                passo_index
-            ] = opcoes_normalizadas
-
-            print(
-                f"Passo [{passo_index}/"
-                f"{len(cadeia_original)}]: "
-                f"{len(opcoes_normalizadas)} "
-                f"opções válidas após "
-                f"normalização."
-            )
-
-        except Exception as erro:
-
-            print(
-                f"Erro no Passo "
-                f"{passo_index}: {erro}"
-            )
-
-            cache_blocos[
-                passo_index
-            ] = []
-
-        if (
-            indice + 1
-            < len(cadeia_original)
-        ):
-            time.sleep(
-                TEMPO_PROTECAO_COTA
-            )
+        if pos < len(steps):
+            time.sleep(TEMPO_PROTECAO_COTA)
 
     return cache_blocos
 
 
-# ==============================================================================
-# CONSTRUÇÃO DO CONTEXTO DA FASE 2
-# ==============================================================================
+# ============================================================
+# REPRESENTAÇÃO COMPACTA — NOVA
+# ============================================================
 
-def extrair_postcondition_do_passo(
-    especificacao: str,
-) -> Optional[dict]:
+def gerar_assinatura_semantica(info: GadgetInfo) -> str:
+    """
+    Constrói a representação compacta baseada ESTRITAMENTE no JSON (Fase 1),
+    sem fazer parsing de string assembly. Isso garante fidelidade semântica 
+    e economia extrema de tokens.
+    """
+    parts = []
+    
+    # 1. Mapeamento de fluxo de dados (Value Flow)
+    flow = info.semantic.get("value_flow_structured", {})
+    for reg, expr in flow.items():
+        if isinstance(expr, list) and len(expr) == 2 and expr[0] == "STACK":
+            parts.append(f"{reg}<-S[{expr[1]}]")
+        elif isinstance(expr, str):
+            parts.append(f"{reg}<-{expr}")
+            
+    # 2. Flags para comportamentos complexos / side-effects
+    if info.semantic.get("memory_write", False):
+        parts.append("MEM_W")
+    if info.semantic.get("xchg_count", 0) > 0:
+        parts.append("XCHG")
+    if info.semantic.get("pushad_count", 0) > 0:
+        parts.append("PUSHAD")
+    if info.semantic.get("unknown_instructions", []):
+        parts.append("UNK_INS")
 
-    match = re.search(
-        r"POSTCONDITION:\s*"
-        r"\n?\s*"
-        r"([A-Za-z0-9]+)"
-        r"\s*==\s*"
-        r"(0x[0-9a-fA-F]+)",
-        especificacao,
-        flags=re.IGNORECASE,
-    )
-
-    if not match:
-        return None
-
-    return {
-        "registrador": match.group(1).upper(),
-        "valor": match.group(2),
-    }
-
-
-def construir_contexto_compacto(
-    cadeia_original: List[str],
-    cache_blocos: Dict[int, List[dict]],
-) -> List[dict]:
-
-    contexto = []
-
-    for indice, especificacao in enumerate(
-        cadeia_original
-    ):
-
-        passo = indice + 1
-
-        postcondition = (
-            extrair_postcondition_do_passo(
-                especificacao
-            )
-        )
-
-        opcoes = []
-
-        for opcao in cache_blocos.get(
-            passo,
-            [],
-        ):
-
-            if not isinstance(
-                opcao,
-                dict,
-            ):
-                continue
-
-            seq = opcao.get(
-                "sequencia_gadgets",
-                [],
-            )
-
-            sequencia_normalizada = []
-
-            for gadget in seq:
-
-                if not isinstance(
-                    gadget,
-                    dict,
-                ):
-                    continue
-
-                gadget_id = gadget.get("id")
-
-                address = gadget.get(
-                    "address"
-                )
-
-                asm = gadget.get(
-                    "asm"
-                )
-
-                if not all(
-                    isinstance(x, str)
-                    and x.strip()
-                    for x in (
-                        gadget_id,
-                        address,
-                        asm,
-                    )
-                ):
-                    continue
-
-                # Mantemos TODOS os metadados.
-                sequencia_normalizada.append(
-                    {
-                        "id": gadget_id,
-                        "address": address,
-                        "asm": asm,
-                    }
-                )
-
-            if sequencia_normalizada:
-                opcoes.append(
-                    {
-                        "sequencia_gadgets":
-                            sequencia_normalizada
-                    }
-                )
-
-        contexto.append(
-            {
-                "passo": passo,
-                "objetivo": postcondition,
-                "opcoes": opcoes,
-            }
-        )
-
-    return contexto
+    # 3. Controle de Fluxo (Terminator)
+    terminator = info.control_flow.get("terminator", "UNKNOWN")
+    ret_imm = info.control_flow.get("ret_immediate", 0)
+    
+    if terminator == "RET":
+        parts.append(f"RET:{ret_imm}")
+    elif terminator in ("JMP", "CALL"):
+        eip_src = info.control_flow.get("eip_expression_structured", [])
+        if eip_src and isinstance(eip_src, list) and eip_src[0] == "STACK":
+            parts.append(f"{terminator}<-S[{eip_src[1]}]")
+        else:
+            parts.append(f"{terminator}<-{info.control_flow.get('eip_source', '?')}")
+    else:
+        parts.append(terminator)
+        
+    # 4. Stack Delta (tamanho total do frame do gadget)
+    delta = info.semantic.get("stack_delta", 0)
+    parts.append(f"Δ{delta}")
+    
+    return ";".join(parts)
 
 
-# ==============================================================================
-# NORMALIZAÇÃO / BLINDAGEM DA FASE 2
-# ==============================================================================
+# ============================================================
+# REQUISITOS CONCRETOS
+# ============================================================
 
-def construir_opcoes_por_passo(
-    contexto_compacto: List[dict],
-) -> Dict[int, List[List[str]]]:
+def extrair_requisitos_concretos(step: TargetStep) -> Dict[str, int]:
+    requisitos = {}
+    for reg, value in step.stack_data.items():
+        requisitos[reg.upper()] = value
 
-    resultado: Dict[
-        int,
-        List[List[str]]
-    ] = {}
-
-    for item in contexto_compacto:
-
-        passo = item.get(
-            "passo"
-        )
-
-        if not isinstance(
-            passo,
-            int,
-        ):
+    for reg, req in step.requirements.items():
+        reg = reg.upper()
+        if reg in requisitos:
             continue
-
-        resultado[passo] = []
-
-        for opcao in item.get(
-            "opcoes",
-            [],
-        ):
-
-            seq = opcao.get(
-                "sequencia_gadgets",
-                [],
-            )
-
-            ids = []
-
-            for gadget in seq:
-
-                gadget_id = gadget.get(
-                    "id"
-                )
-
-                if isinstance(
-                    gadget_id,
-                    str,
-                ):
-                    ids.append(
-                        gadget_id
-                    )
-
-            if ids:
-                resultado[passo].append(ids)
-
-    return resultado
-
-
-def extrair_sequencias_selecionadas(
-    resultado_llm: dict,
-) -> Dict[int, List[str]]:
-
-    selecionadas: Dict[
-        int,
-        List[str]
-    ] = {}
-
-    for item in resultado_llm.get(
-        "passos_selecionados",
-        [],
-    ):
-
-        if not isinstance(
-            item,
-            dict,
-        ):
+        if not isinstance(req, dict):
             continue
-
-        passo = item.get(
-            "passo_index"
-        )
-
-        seq = item.get(
-            "sequencia_escolhida",
-            [],
-        )
-
-        if (
-            not isinstance(
-                passo,
-                int,
-            )
-            or not isinstance(
-                seq,
-                list,
-            )
-        ):
+        concrete = req.get("concrete_value")
+        if concrete is None:
             continue
-
-        ids = []
-
-        for gadget_id in seq:
-
-            if isinstance(
-                gadget_id,
-                str,
-            ):
-                gadget_id = gadget_id.strip()
-
-                if gadget_id:
-                    ids.append(
-                        gadget_id
-                    )
-
-        selecionadas[
-            passo
-        ] = ids
-
-    return selecionadas
-
-
-def sequencia_esta_nas_opcoes(
-    passo: int,
-    sequencia: List[str],
-    opcoes_por_passo: Dict[int, List[List[str]]],
-) -> bool:
-
-    opcoes = opcoes_por_passo.get(
-        passo,
-        [],
-    )
-
-    return sequencia in opcoes
-
-def normalizar_layout_da_fase2(
-    resultado_llm: dict,
-    gadgets_por_id: Dict[str, GadgetInfo],
-    contexto_compacto: List[dict],
-) -> Tuple[
-    List[dict],
-    List[str],
-]:
-
-    erros = []
-
-    layout = resultado_llm.get(
-        "layout_completo_pilha",
-        [],
-    )
-
-    if not isinstance(
-        layout,
-        list,
-    ):
-        return [], [
-            "LAYOUT_FASE2 não é uma lista."
-        ]
-
-    opcoes_por_passo = (
-        construir_opcoes_por_passo(
-            contexto_compacto
-        )
-    )
-
-    selecionadas = (
-        extrair_sequencias_selecionadas(
-            resultado_llm
-        )
-    )
-
-    layout_normalizado = []
-
-    # --------------------------------------------------------------------------
-    # 1. Validar as sequências escolhidas
-    # --------------------------------------------------------------------------
-
-    for passo, sequencia in selecionadas.items():
-
-        if not sequencia:
-            erros.append(
-                f"Passo {passo}: "
-                "sequência vazia."
-            )
-            continue
-
-        if not sequencia_esta_nas_opcoes(
-            passo,
-            sequencia,
-            opcoes_por_passo,
-        ):
-            erros.append(
-                f"Passo {passo}: "
-                f"sequência selecionada "
-                f"{sequencia} não corresponde "
-                "a nenhuma opção fornecida pela Fase 1."
-            )
-
-    # --------------------------------------------------------------------------
-    # 2. Normalizar cada slot
-    # --------------------------------------------------------------------------
-
-    for item in layout:
-
-        if not isinstance(
-            item,
-            dict,
-        ):
-            erros.append(
-                "Layout contém item que não é objeto."
-            )
-            continue
-
-        novo_item = dict(item)
-
-        tipo = novo_item.get(
-            "tipo"
-        )
-
-        passo = novo_item.get(
-            "passo_origem"
-        )
-
-        if tipo == "GADGET_ADDR":
-
-            gadget_id = novo_item.get(
-                "gadget_id"
-            )
-
-            if not isinstance(
-                gadget_id,
-                str,
-            ):
-                erros.append(
-                    f"Slot {novo_item.get('slot')}: "
-                    "GADGET_ADDR sem gadget_id."
-                )
-                continue
-
-            gadget_id = gadget_id.strip()
-
-            info = gadgets_por_id.get(
-                gadget_id
-            )
-
-            if info is None:
-                erros.append(
-                    f"Slot {novo_item.get('slot')}: "
-                    f"gadget_id '{gadget_id}' "
-                    "não existe no catálogo."
-                )
-                continue
-
-            if not isinstance(
-                passo,
-                int,
-            ):
-                erros.append(
-                    f"Slot {novo_item.get('slot')}: "
-                    "GADGET_ADDR sem passo_origem válido."
-                )
-                continue
-
-            seq_selecionada = selecionadas.get(
-                passo,
-                [],
-            )
-
-            if gadget_id not in seq_selecionada:
-                erros.append(
-                    f"Slot {novo_item.get('slot')}: "
-                    f"gadget {gadget_id} "
-                    f"não pertence à sequência "
-                    f"selecionada do passo {passo}."
-                )
-                continue
-
-            # ------------------------------------------------------------------
-            # BLINDAGEM PRINCIPAL
-            # ------------------------------------------------------------------
-            # O LLM pode ter enviado:
-            #
-            # valor_hex = 0x00000000
-            # gadget_asm = "mov eax,..."
-            #
-            # Isso é simplesmente ignorado.
-            #
-            # A identidade REAL vem exclusivamente do catálogo.
-            # ------------------------------------------------------------------
-
-            novo_item[
-                "gadget_id"
-            ] = info.gadget_id
-
-            novo_item[
-                "valor_hex"
-            ] = info.address
-
-            novo_item[
-                "gadget_asm"
-            ] = info.asm
-
-        elif tipo in {
-            "STACK_DATA",
-            "PADDING_DUMMY",
-        }:
-
-            # Esses tipos podem usar valor_hex produzido pelo LLM.
-            # Apenas verificamos posteriormente se o valor é DWORD válido.
+        try:
+            requisitos[reg] = parse_uint32(concrete)
+        except ValueError:
             pass
 
-        else:
+    return requisitos
 
-            erros.append(
-                f"Slot {novo_item.get('slot')}: "
-                f"tipo inválido '{tipo}'."
-            )
 
-        layout_normalizado.append(
-            novo_item
-        )
+# ============================================================
+# CONTEXTO COMPACTO DA FASE 2
+# ============================================================
 
-    # --------------------------------------------------------------------------
-    # 3. Validar pertencimento dos gadgets ao conjunto escolhido/disponível
-    # --------------------------------------------------------------------------
-
-    ids_selecionados = set()
-
-    for passo, sequencia in selecionadas.items():
-        for gadget_id in sequencia:
-            ids_selecionados.add(gadget_id)
-
-    for item in layout_normalizado:
-
-        if item.get("tipo") != "GADGET_ADDR":
-            continue
-
-        gadget_id = item.get("gadget_id")
-        passo = item.get("passo_origem")
-
-        if not isinstance(gadget_id, str):
-            erros.append(
-                f"Slot {item.get('slot')}: "
-                "GADGET_ADDR sem gadget_id."
-            )
-            continue
-
-        if not isinstance(passo, int):
-            erros.append(
-                f"Slot {item.get('slot')}: "
-                "GADGET_ADDR sem passo_origem válido."
-            )
-            continue
-
-        # O gadget usado no layout precisa ter sido selecionado
-        # em passos_selecionados.
-        if gadget_id not in ids_selecionados:
-            erros.append(
-                f"Slot {item.get('slot')}: "
-                f"gadget {gadget_id} aparece no layout, "
-                "mas não foi selecionado em passos_selecionados."
-            )
-
-        # O gadget também precisa pertencer às opções válidas
-        # do passo correspondente.
-        seq_do_passo = selecionadas.get(
-            passo,
-            []
-        )
-
-        if gadget_id not in seq_do_passo:
-            erros.append(
-                f"Slot {item.get('slot')}: "
-                f"gadget {gadget_id} não pertence "
-                f"à sequência selecionada do passo {passo}."
-            )
-
-    return layout_normalizado, erros
-
-
-# ==============================================================================
-# VALIDAÇÃO E UNICORN
-# ==============================================================================
-
-def validar_layout_pilha(
-    layout_pilha: List[Dict],
-) -> List[str]:
-
-    erros = []
-
-    if not layout_pilha:
-        return [
-            "ERRO ESTRUTURAL: "
-            "O layout da pilha está vazio."
-        ]
-
-    # Primeiro item fisicamente precisa ser GADGET_ADDR.
-    if (
-        layout_pilha[0].get("tipo")
-        != "GADGET_ADDR"
-    ):
-        erros.append(
-            "ERRO ESTRUTURAL FATAL: "
-            "O slot 0 DEVE ser do tipo GADGET_ADDR."
-        )
-
-    for indice, item in enumerate(
-        layout_pilha
-    ):
-
-        if item.get("slot") != indice:
-            erros.append(
-                f"ERRO ESTRUTURAL: "
-                f"Slot declarado como "
-                f"{item.get('slot')} "
-                f"na posição {indice}."
-            )
-
-        tipo = item.get(
-            "tipo"
-        )
-
-        if tipo not in {
-            "GADGET_ADDR",
-            "STACK_DATA",
-            "PADDING_DUMMY",
-        }:
-            erros.append(
-                f"ERRO ESTRUTURAL: "
-                f"Slot {indice} possui tipo "
-                f"inválido '{tipo}'."
-            )
-
-        try:
-
-            valor = parse_uint32(
-                item.get(
-                    "valor_hex"
-                )
-            )
-
-            item["valor_hex"] = (
-                f"0x{valor:08x}"
-            )
-
-        except Exception:
-
-            erros.append(
-                f"ERRO ESTRUTURAL: "
-                f"Slot {indice} possui "
-                "valor_hex inválido."
-            )
-
-    return erros
-
-
-def validar_gadgets_do_layout(
-    layout_pilha: List[Dict],
-    gadgets_por_id: Dict[str, GadgetInfo],
-) -> List[str]:
-
-    erros = []
-
-    for indice, item in enumerate(
-        layout_pilha
-    ):
-
-        if (
-            item.get("tipo")
-            != "GADGET_ADDR"
-        ):
-            continue
-
-        gadget_id = item.get(
-            "gadget_id"
-        )
-
-        info = (
-            gadgets_por_id.get(
-                gadget_id
-            )
-            if isinstance(
-                gadget_id,
-                str,
-            )
-            else None
-        )
-
-        if info is None:
-            erros.append(
-                f"ERRO ESTRUTURAL: "
-                f"Slot {indice} (GADGET_ADDR) "
-                f"informou ID '{gadget_id}' "
-                "ausente no catálogo."
-            )
-            continue
-
-        # Endereço deve ser SEMPRE o endereço do catálogo.
-        try:
-
-            endereco_layout = parse_uint32(
-                item.get(
-                    "valor_hex"
-                )
-            )
-
-            endereco_catalogo = parse_uint32(
-                info.address
-            )
-
-            if endereco_layout != endereco_catalogo:
-                erros.append(
-                    f"ERRO ESTRUTURAL: "
-                    f"Slot {indice} (ID {gadget_id}) "
-                    f"declarou endereço "
-                    f"'{item.get('valor_hex')}', "
-                    f"mas o catálogo exige "
-                    f"'{info.address}'."
-                )
-
-        except Exception:
-
-            erros.append(
-                f"ERRO ESTRUTURAL: "
-                f"Slot {indice} possui "
-                "endereço malformado."
-            )
-
-        # Assembly deve ser exatamente o catálogo.
-        asm_declarado = str(
-            item.get(
-                "gadget_asm",
-                ""
-            )
-        ).strip()
-
-        if asm_declarado != info.asm.strip():
-
-            erros.append(
-                f"ERRO ESTRUTURAL: "
-                f"Slot {indice} (ID {gadget_id}) "
-                f"declarou asm '{asm_declarado}', "
-                f"mas o catálogo exige "
-                f"'{info.asm}'."
-            )
-
-    return erros
-
-
-# ==============================================================================
-# ASSEMBLY / MEMÓRIA
-# ==============================================================================
-
-def compilar_assembly(
-    instrucoes: str,
-) -> bytes:
-
-    ks = keystone.Ks(
-        keystone.KS_ARCH_X86,
-        keystone.KS_MODE_32,
-    )
-
-    encoding, _ = ks.asm(
-        instrucoes
-        .replace(";", "\n")
-        .replace(
-            "DWORD PTR DS:",
-            "DWORD PTR ",
-        )
-    )
-
-    return bytes(encoding)
-
-
-def alinhar_pagina(
-    endereco: int,
-) -> int:
-
-    return endereco & ~(
-        PAGE_SIZE - 1
-    )
-
-
-def mapear_pagina_se_necessario(
-    mu: Uc,
-    endereco: int,
-    paginas_mapeadas: set,
-) -> None:
-
-    pagina = alinhar_pagina(
-        endereco
-    )
-
-    if pagina not in paginas_mapeadas:
-
-        mu.mem_map(
-            pagina,
-            PAGE_SIZE,
-            UC_PROT_ALL,
-        )
-
-        paginas_mapeadas.add(
-            pagina
-        )
-
-
-def ler_registradores(
-    mu: Uc,
-) -> Dict[str, int]:
-
-    return {
-        nome: mu.reg_read(
-            constante
-        )
-        for nome, constante
-        in REGISTRADORES_X86.items()
-    } | {
-        "EIP": mu.reg_read(
-            UC_X86_REG_EIP
-        ),
-        "ESP": mu.reg_read(
-            UC_X86_REG_ESP
-        ),
-    }
-
-
-# ==============================================================================
-# HOOKS
-# ==============================================================================
-
-def hook_code(
-    mu,
-    address,
-    size,
-    state: EmulatorState,
-):
-
-    # Fecha instrução anterior.
-    if state.current_instruction:
-
-        state.current_instruction.esp_after = (
-            mu.reg_read(
-                UC_X86_REG_ESP
-            )
-        )
-
-        state.current_instruction.eip_after = (
-            address
-        )
-
-        state.trace.append(
-            state.current_instruction
-        )
-
-    asm_str = state.gadget_map.get(
-        address,
-        "offset interno / instrução intermediária",
-    )
-
-    state.current_instruction = (
-        InstructionTrace(
-            step_index=len(
-                state.trace
-            ),
-            eip=address,
-            esp_before=mu.reg_read(
-                UC_X86_REG_ESP
-            ),
-            asm_context=asm_str,
-            mem_accesses=[],
-        )
-    )
-
-
-def hook_mem_access(
-    mu,
-    access,
-    address,
-    size,
-    value,
-    state: EmulatorState,
-):
-
-    if not state.current_instruction:
-        return
-
-    is_write = (
-        access == UC_MEM_WRITE
-    )
-
-    is_stack = (
-        state.stack_map_base
-        <= address
-        <
-        (
-            state.stack_map_base
-            + state.stack_map_size
-        )
-    )
-
-    if not is_write:
-
-        try:
-
-            real_value = int.from_bytes(
-                mu.mem_read(
-                    address,
-                    size,
-                ),
-                byteorder="little",
-            )
-
-        except Exception:
-
-            real_value = 0
-
-    else:
-
-        real_value = value
-
-    state.current_instruction.mem_accesses.append(
-        MemAccess(
-            is_write=is_write,
-            address=address,
-            size=size,
-            value=real_value,
-            is_stack=is_stack,
-        )
-    )
-
-
-def hook_mem_invalid(
-    mu,
-    access,
-    address,
-    size,
-    value,
-    state: EmulatorState,
-):
-
-    if access == UC_MEM_FETCH_UNMAPPED:
-
-        state.reason = (
-            TerminationReason.MEM_UNMAPPED_FETCH
-        )
-
-    elif access == UC_MEM_READ_UNMAPPED:
-
-        state.reason = (
-            TerminationReason.MEM_UNMAPPED_READ
-        )
-
-    elif access == UC_MEM_WRITE_UNMAPPED:
-
-        state.reason = (
-            TerminationReason.MEM_UNMAPPED_WRITE
-        )
-
-    else:
-
-        state.reason = (
-            TerminationReason.EMULATION_ERROR
-        )
-
-    return False
-
-
-# ==============================================================================
-# EMULAÇÃO
-# ==============================================================================
-
-def emular_pilha_unicorn(
-    layout_pilha: List[Dict],
-    mapa_gadgets: Dict[str, str],
-    gadgets_por_id: Dict[str, GadgetInfo],
-    ambiente: EmulationEnvironment,
-    postcondicoes_alvo: Dict[str, int],
-) -> Tuple[
-    bool,
-    Dict[str, int],
-    List[str],
-    Optional[EmulatorState],
-]:
-
-    erros_layout = validar_layout_pilha(
-        layout_pilha
-    )
-
-    erros_gadgets = validar_gadgets_do_layout(
-        layout_pilha,
-        gadgets_por_id,
-    )
-
-    erros = (
-        erros_layout
-        + erros_gadgets
-    )
-
-    if erros:
-        return (
-            False,
-            {},
-            erros,
-            None,
-        )
-
-    mu = Uc(
-        UC_ARCH_X86,
-        UC_MODE_32,
-    )
-
-    paginas_mapeadas = set()
-
-    stack_map_base = (
-        ambiente.stack_base
-        - ambiente.stack_headroom
-    )
-
-    stack_map_size = (
-        ambiente.stack_size
-        + ambiente.stack_headroom
-    )
-
-    estado = EmulatorState(
-        stack_base=ambiente.stack_base,
-        stack_size=ambiente.stack_size,
-        stack_map_base=stack_map_base,
-        stack_map_size=stack_map_size,
-        gadget_map={
-            int(
-                endereco,
-                16,
-            ): asm
-            for endereco, asm
-            in mapa_gadgets.items()
-        },
-    )
-
-    try:
-
-        # ----------------------------------------------------------------------
-        # SENTINELA
-        # ----------------------------------------------------------------------
-
-        mu.mem_map(
-            SENTINEL_ADDRESS,
-            PAGE_SIZE,
-            UC_PROT_READ | UC_PROT_EXEC,
-        )
-
-        paginas_mapeadas.add(
-            SENTINEL_ADDRESS
-        )
-
-        # ----------------------------------------------------------------------
-        # STACK
-        # ----------------------------------------------------------------------
-
-        mu.mem_map(
-            stack_map_base,
-            stack_map_size,
-            UC_PROT_ALL,
-        )
-
-        for endereco in range(
-            stack_map_base,
-            stack_map_base + stack_map_size,
-            PAGE_SIZE,
-        ):
-            paginas_mapeadas.add(
-                endereco
-            )
-
-        # ----------------------------------------------------------------------
-        # REGISTRADORES
-        # ----------------------------------------------------------------------
-
-        for nome, constante in REGISTRADORES_X86.items():
-
-            mu.reg_write(
-                constante,
-                ambiente.initial_registers.get(
-                    nome,
-                    0,
-                )
-                & 0xFFFFFFFF,
-            )
-
-        # ----------------------------------------------------------------------
-        # MEMÓRIA EXTERNA
-        # ----------------------------------------------------------------------
-
-        for endereco, valor in (
-            ambiente.memory_values.items()
-        ):
-
-            mapear_pagina_se_necessario(
-                mu,
-                endereco,
-                paginas_mapeadas,
-            )
-
-            mu.mem_write(
-                endereco,
-                struct.pack(
-                    "<I",
-                    valor
-                    & 0xFFFFFFFF,
-                ),
-            )
-
-        # ----------------------------------------------------------------------
-        # GADGETS
-        # ----------------------------------------------------------------------
-
-        for endereco_str, asm in mapa_gadgets.items():
-
-            endereco = int(
-                endereco_str,
-                16,
-            )
-
-            opcodes = compilar_assembly(
-                asm
-            )
-
-            if not opcodes:
-                raise ValueError(
-                    f"Gadget {endereco_str} "
-                    f"não gerou bytes: {asm}"
-                )
-
-            for offset in range(
-                0,
-                len(opcodes),
-                PAGE_SIZE,
-            ):
-
-                mapear_pagina_se_necessario(
-                    mu,
-                    endereco + offset,
-                    paginas_mapeadas,
-                )
-
-            mu.mem_write(
-                endereco,
-                opcodes,
-            )
-
-        # ----------------------------------------------------------------------
-        # LAYOUT DA STACK
-        # ----------------------------------------------------------------------
-
-        dados_pilha = bytearray()
-
-        for item in layout_pilha:
-
-            valor = parse_uint32(
-                item.get(
-                    "valor_hex"
-                )
-            )
-
-            dados_pilha.extend(
-                struct.pack(
-                    "<I",
-                    valor,
-                )
-            )
-
-        # Terminação lógica formal.
-        dados_pilha.extend(
-            struct.pack(
-                "<I",
-                SENTINEL_ADDRESS,
-            )
-        )
-
-        if (
-            len(dados_pilha)
-            > ambiente.stack_size
-        ):
-            return (
-                False,
-                {},
-                [
-                    "Layout excede stack_size."
-                ],
-                estado,
-            )
-
-        mu.mem_write(
-            ambiente.stack_base,
-            bytes(dados_pilha),
-        )
-
-        # ----------------------------------------------------------------------
-        # HOOKS
-        # ----------------------------------------------------------------------
-
-        mu.hook_add(
-            UC_HOOK_CODE,
-            hook_code,
-            user_data=estado,
-        )
-
-        mu.hook_add(
-            UC_HOOK_MEM_READ
-            | UC_HOOK_MEM_WRITE,
-            hook_mem_access,
-            user_data=estado,
-        )
-
-        mu.hook_add(
-            UC_HOOK_MEM_FETCH_UNMAPPED
-            | UC_HOOK_MEM_READ_UNMAPPED
-            | UC_HOOK_MEM_WRITE_UNMAPPED,
-            hook_mem_invalid,
-            user_data=estado,
-        )
-
-        # ----------------------------------------------------------------------
-        # BOOT
-        # ----------------------------------------------------------------------
-
-        mu.reg_write(
-            UC_X86_REG_ESP,
-            ambiente.stack_base + 4,
-        )
-
-        primeiro_gadget = parse_uint32(
-            layout_pilha[0][
-                "valor_hex"
-            ]
-        )
-
-        try:
-
-            mu.emu_start(
-                primeiro_gadget,
-                SENTINEL_ADDRESS,
-                count=MAX_INSTRUCOES_EMULACAO,
-            )
-
-            if estado.reason is None:
-
-                eip_final = mu.reg_read(
-                    UC_X86_REG_EIP
-                )
-
-                if (
-                    eip_final
-                    == SENTINEL_ADDRESS
-                ):
-                    estado.reason = (
-                        TerminationReason.SUCCESS_SENTINEL
-                    )
-
-                else:
-                    estado.reason = (
-                        TerminationReason.TIMEOUT_INSTRUCTIONS
-                    )
-
-        except UcError as erro:
-
-            if estado.reason is None:
-
-                estado.reason = (
-                    TerminationReason.EMULATION_ERROR
-                )
-
-                erros.append(
-                    f"Exceção nativa: {erro}"
-                )
-
-        # ----------------------------------------------------------------------
-        # FECHAR ÚLTIMA INSTRUÇÃO
-        # ----------------------------------------------------------------------
-
-        if state_current := estado.current_instruction:
-
-            state_current.esp_after = (
-                mu.reg_read(
-                    UC_X86_REG_ESP
-                )
-            )
-
-            state_current.eip_after = (
-                mu.reg_read(
-                    UC_X86_REG_EIP
-                )
-            )
-
-            estado.trace.append(
-                state_current
-            )
-
-            estado.current_instruction = None
-
-        regs_finais = ler_registradores(
-            mu
-        )
-
-        # ----------------------------------------------------------------------
-        # VALIDAÇÃO DAS POSTCONDITIONS
-        # ----------------------------------------------------------------------
-        falhas_post = validar_postcondicoes(
-            regs_finais, 
-            postcondicoes_alvo
-        )
-
-        # Atualiza o motivo de término baseado nas postconditions
-        if not falhas_post:
-            estado.reason = TerminationReason.POSTCONDITION_SATISFIED
-        elif estado.reason is None:
-            if regs_finais["EIP"] == SENTINEL_ADDRESS:
-                estado.reason = TerminationReason.SUCCESS_SENTINEL
-            else:
-                estado.reason = TerminationReason.TIMEOUT_INSTRUCTIONS
-
-        # Sucesso se atingiu as postconditions OU se terminou no sentinela sem quebrar
-        sucesso = estado.reason in {
-            TerminationReason.POSTCONDITION_SATISFIED,
-            TerminationReason.SUCCESS_SENTINEL,
-        }
-
-        if sucesso:
-            return (
-                True,
-                regs_finais,
-                [],
-                estado,
-            )
-
-        # Se falhou, adicionamos as falhas de postcondition aos erros
-        if falhas_post:
-            erros.extend(falhas_post)
-            
-        erros.append(
-            "Término Lógico Frustrado: "
-            + (
-                estado.reason.value
-                if estado.reason
-                else "Indefinido"
-            )
-        )
-
-        return (
-            False,
-            regs_finais,
-            erros,
-            estado,
-        )
-
-    except Exception as erro:
-
-        erros.append(
-            f"Falha de sistema preparatório: "
-            f"{erro}"
-        )
-
-        return (
-            False,
-            {},
-            erros,
-            estado,
-        )
-
-
-# ==============================================================================
-# AUDITORIA CONCRETA DA STACK
-# ==============================================================================
-
-def auditar_consumo_stack(
-    layout_pilha: List[Dict],
-    trace: List[InstructionTrace],
-    stack_base: int,
-) -> List[str]:
-
-    erros_auditoria = []
-
-    for item in layout_pilha:
-
-        slot = item.get(
-            "slot",
-            -1,
-        )
-
-        if not isinstance(
-            slot,
-            int,
-        ):
-            continue
-
-        if slot < 0:
-            continue
-
-        slot_addr = (
-            stack_base
-            + slot * 4
-        )
-
-        tipo_declarado = item.get(
-            "tipo"
-        )
-
-        if slot == 0:
-
-            item[
-                "status_consumo"
-            ] = (
-                "START_EIP (Harness Boot)"
-            )
-
-            continue
-
-        acessos = []
-
-        for step in trace:
-
-            for mem in step.mem_accesses:
-
-                if mem.address == slot_addr:
-
-                    acessos.append(
-                        (step, mem)
-                    )
-
-        if acessos:
-
-            primeiro_step, primeiro_mem = (
-                acessos[0]
-            )
-
-            if primeiro_mem.is_write:
-
-                status = "STACK_WRITE"
-
-            else:
-
-                if (
-                    primeiro_step.eip_after
-                    == primeiro_mem.value
-                ):
-
-                    status = (
-                        "CONTROL_FLOW_TARGET"
-                    )
-
-                else:
-
-                    status = "DATA_READ"
-
-            item[
-                "status_consumo"
-            ] = (
-                f"{status} "
-                f"(via EIP: "
-                f"{hex(primeiro_step.eip)})"
-            )
-
-            if (
-                tipo_declarado
-                == "PADDING_DUMMY"
-            ):
-
-                erros_auditoria.append(
-                    f"FALHA LÓGICA: "
-                    f"Slot {slot} declarado "
-                    f"PADDING, mas sofreu "
-                    f"{status}."
-                )
-
-            elif (
-                tipo_declarado
-                == "STACK_DATA"
-                and status
-                == "CONTROL_FLOW_TARGET"
-            ):
-
-                erros_auditoria.append(
-                    f"FALHA LÓGICA: "
-                    f"Slot {slot} declarado "
-                    f"STACK_DATA, mas a CPU "
-                    f"saltou para o seu valor "
-                    f"({hex(primeiro_mem.value)})."
-                )
-
-            elif (
-                tipo_declarado
-                == "GADGET_ADDR"
-                and status
-                == "DATA_READ"
-            ):
-
-                erros_auditoria.append(
-                    f"FALHA LÓGICA: "
-                    f"Slot {slot} declarado "
-                    f"GADGET_ADDR, mas foi "
-                    f"lido como dado genérico."
-                )
-
-        else:
-
-            bypassado = False
-
-            for step in trace:
-
-                if (
-                    step.esp_after is not None
-                    and step.esp_before <= slot_addr < step.esp_after
-                ):
-
-                    bypassado = True
-                    break
-
-            if bypassado:
-
-                item[
-                    "status_consumo"
-                ] = "BYPASSED (Unread)"
-
-                if (
-                    tipo_declarado
-                    != "PADDING_DUMMY"
-                ):
-
-                    erros_auditoria.append(
-                        f"FALHA LÓGICA: "
-                        f"Slot {slot} declarado "
-                        f"{tipo_declarado}, mas foi "
-                        "bypassado pelo ESP."
-                    )
-
-            else:
-
-                item[
-                    "status_consumo"
-                ] = "NOT REACHED"
-
-                if (
-                    tipo_declarado
-                    != "PADDING_DUMMY"
-                ):
-
-                    erros_auditoria.append(
-                        f"FALHA LÓGICA: "
-                        f"Slot {slot} declarado "
-                        f"{tipo_declarado}, mas a CPU "
-                        "nunca alcançou esse endereço."
-                    )
-
-    return erros_auditoria
-
-
-# ==============================================================================
-# FASE 2
-# ==============================================================================
-
-def executar_fase2(
-    cliente: Groq,
-    cadeia_original: List[str],
-    cache_blocos: Dict[int, List[dict]],
-    mapa_gadgets: Dict[str, str],
-    gadgets_por_id: Dict[str, GadgetInfo],
-    postcondicoes_alvo: Dict[str, int],
-    ambiente: EmulationEnvironment,
-) -> dict:
-
-    print(
-        "\n--- FASE 2: SÍNTESE DA PILHA "
-        "COM EMULAÇÃO UNICORN ---"
-    )
-
-    contexto_compacto = (
-        construir_contexto_compacto(
-            cadeia_original,
-            cache_blocos,
-        )
-    )
-
-    prompt_base = construir_prompt_fase2(
-        contexto_compacto,
-        postcondicoes_alvo,
-    )
-
-    feedback_unicorn = ""
-
-    resultado_final: dict = {
-        "status_validacao":
-            "NÃO VALIDADO",
-        "stack_base_usado":
-            ambiente.stack_base,
-    }
-
-    for ciclo in range(
-        MAX_REFLEXION_LOOPS + 1
-    ):
-
-        prompt_atual = prompt_base
-
-        if feedback_unicorn:
-
-            prompt_atual += (
-                "\n\n"
-                "ERROS DETECTADOS NA TENTATIVA ANTERIOR:\n"
-                f"{feedback_unicorn}\n\n"
-                "Corrija o layout mantendo estritamente "
-                "as identidades e opções disponíveis."
-            )
-
-        try:
-
-            resposta = executar_chamada_llm(
-                cliente,
-                MODELO_FASE2,
-                prompt_atual,
-                SCHEMA_FASE2,
-                INSTRUCAO_SISTEMA_FASE2,
-                900,
-            )
-
-            dados_llm = extrair_json_valido(
-                resposta
-            )
-
-            # ------------------------------------------------------------------
-            # BLINDAGEM / NORMALIZAÇÃO
-            # ------------------------------------------------------------------
-
-            layout_atual, erros_normalizacao = (
-                normalizar_layout_da_fase2(
-                    dados_llm,
-                    gadgets_por_id,
-                    contexto_compacto,
-                )
-            )
-
-            resultado_final.update(
-                {
-                    "passos_selecionados":
-                        dados_llm.get(
-                            "passos_selecionados",
-                            []
-                        ),
-                    "analise_efeitos_colaterais":
-                        dados_llm.get(
-                            "analise_efeitos_colaterais",
-                            "",
-                        ),
-                    "layout_completo_pilha":
-                        layout_atual,
-                }
-            )
-
-            if erros_normalizacao:
-
-                resultado_final[
-                    "status_validacao"
-                ] = "NÃO VALIDADO"
-
-                resultado_final[
-                    "erros_finais"
-                ] = erros_normalizacao
-
-                print(
-                    "\n[!] Falhas na normalização "
-                    "da Fase 2:"
-                )
-
-                for erro in erros_normalizacao:
-                    print(
-                        f"    - {erro}"
-                    )
-
-                feedback_unicorn = (
-                    "\n".join(
-                        erros_normalizacao
-                    )
-                )
-
-                continue
-
-            # ------------------------------------------------------------------
-            # EMULAÇÃO
-            # ------------------------------------------------------------------
-
-            (
-                sucesso_emulacao,
-                registradores_finais,
-                erros_emulacao,
-                emu_state,
-            ) = emular_pilha_unicorn(
-                layout_atual,
-                mapa_gadgets,
-                gadgets_por_id,
-                ambiente,
-                postcondicoes_alvo,
-            )
-
-            resultado_final[
-                "trace_execucao"
-            ] = emu_state
-
-            resultado_final[
-                "registradores_finais"
-            ] = registradores_finais
-
-            if emu_state is None:
-
-                todas_falhas = (
-                    erros_emulacao
-                )
-
-                trace_str = ""
-
-            else:
-
-                erros_postcondicoes = (
-                    validar_postcondicoes(
-                        registradores_finais,
-                        postcondicoes_alvo,
-                    )
-                )
-
-                erros_auditoria = (
-                    auditar_consumo_stack(
-                        layout_atual,
-                        emu_state.trace,
-                        ambiente.stack_base,
-                    )
-                )
-
-                todas_falhas = (
-                    erros_emulacao
-                    + erros_postcondicoes
-                    + erros_auditoria
-                )
-
-                trace_str = ""
-
-                if emu_state.trace:
-
-                    ultimos = emu_state.trace[-5:]
-
-                    trace_str = (
-                        "\nÚltimas 5 instruções (Trace Concreto):\n"
-                        + "\n".join(
-                            [
-                                (
-                                    f" -> EIP: {hex(t.eip)} | "
-                                    f"ESP: {hex(t.esp_before)} -> "
-                                    f"{hex(t.esp_after) if t.esp_after is not None else '?'} | "
-                                    f"ASM: {t.asm_context}"
-                                )
-                                for t in ultimos
-                            ]
-                        )
-                    )
-            resultado_final[
-                "erros_finais"
-            ] = todas_falhas
-
-            if (
-                not todas_falhas
-                and sucesso_emulacao
-            ):
-
-                print(
-                    "\n[OK] Validação estrutural, "
-                    "semântica e execução "
-                    "aprovadas."
-                )
-
-                resultado_final[
-                    "status_validacao"
-                ] = "VALIDADO"
-
-                return resultado_final
-
-            feedback_unicorn = (
-                "\n".join(
-                    todas_falhas
-                )
-                + trace_str
-            )
-
-            print(
-                "\n[!] Divergências/Falhas "
-                "na Execução:"
-            )
-
-            for erro in todas_falhas:
-
-                print(
-                    f"    - {erro}"
-                )
-
-        except Exception as erro:
-
-            print(
-                "\n[!] Falha na compilação "
-                f"da Fase 2: {erro}"
-            )
-
-            feedback_unicorn = (
-                f"Falha interna: {erro}"
-            )
-
-    return resultado_final
-
-
-# ==============================================================================
-# POSTCONDITIONS
-# ==============================================================================
-
-def validar_postcondicoes(
-    regs_obtidos: Dict[str, int],
-    postcondicoes: Dict[str, int],
-) -> List[str]:
-
-    falhas = []
-
-    for reg, valor_esperado in (
-        postcondicoes.items()
-    ):
-
-        valor_real = regs_obtidos.get(
-            reg
-        )
-
-        if valor_real != valor_esperado:
-
-            falhas.append(
-                f"{reg}: Esperado "
-                f"{hex(valor_esperado)}, "
-                f"obtido "
-                f"{hex(valor_real) if valor_real is not None else 'N/A'}."
-            )
-
-    return falhas
-
-
-# ==============================================================================
-# RELATÓRIO
-# ==============================================================================
-
-def gerar_relatorio(
-    resultado_final: dict,
-    stack_base: int,
+def construir_contexto_compacto(
+    steps: List[TargetStep],
+    cache_blocos: Dict[int, List[Dict[str, Any]]],
+    gadget_by_id: Dict[str, GadgetInfo],
 ) -> str:
+    
+    linhas = []
 
-    status = resultado_final.get(
-        "status_validacao",
-        "DESCONHECIDO",
-    )
+    for step in steps:
+        linhas.append(f"STEP {step.index}")
+        requisitos = extrair_requisitos_concretos(step)
 
-    linhas = [
-        f"=== STATUS FINAL: {status} ===",
-        "",
-        "=== LAYOUT PROPOSTO PELO MODELO vs. AUDITORIA CONCRETA ===",
-        (
-            f"{'Slot':<5} | "
-            f"{'Tipo':<14} | "
-            f"{'Endereço Físico':<16} | "
-            f"{'Valor (Hex)':<12} | "
-            f"{'Auditoria de Hardware':<35} | "
-            f"{'Detalhes'}"
-        ),
-        "-" * 135,
-    ]
+        if requisitos:
+            req_text = ";".join(f"{reg}={hex32(value)}" for reg, value in requisitos.items())
+            linhas.append(f"REQ:{req_text}")
+        else:
+            linhas.append("REQ:-")
 
-    for item in resultado_final.get(
-        "layout_completo_pilha",
-        [],
-    ):
+        options = cache_blocos.get(step.index, [])
 
-        slot = item.get("slot", 0)
+        if not options:
+            linhas.append("OPT:-")
+        else:
+            for option_index, option in enumerate(options):
+                gadgets = []
+                for position, gadget in enumerate(option.get("sequencia_gadgets", [])):
+                    
+                    info = gadget_by_id.get(gadget["id"])
+                    if info:
+                        signature = gerar_assinatura_semantica(info)
+                    else:
+                        signature = "UNK"
+                        
+                    gadgets.append(f"{position}:{gadget['id']}[{signature}]")
 
-        phys_addr = hex(
-            stack_base + (slot * 4)
-        )
-
-        linhas.append(
-            f"{slot:<5} | "
-            f"{item.get('tipo', ''):<14} | "
-            f"{phys_addr:<16} | "
-            f"{item.get('valor_hex', ''):<12} | "
-            f"{item.get('status_consumo', 'N/A'):<35} | "
-            f"{item.get('detalhes', '')}"
-        )
-
-    erros = resultado_final.get(
-        "erros_finais",
-        [],
-    )
-
-    if erros:
-
-        linhas.extend(
-            [
-                "",
-                "=== ERROS / FALHAS LÓGICAS ===",
-            ]
-        )
-
-        for erro in erros:
-            linhas.append(
-                f"- {erro}"
-            )
-
-    regs = resultado_final.get(
-        "registradores_finais",
-        {},
-    )
-
-    if regs:
-
-        linhas.extend(
-            [
-                "",
-                "=== ESTADO FINAL DA CPU ===",
-            ]
-        )
-
-        linhas.append(
-            " | ".join(
-                f"{nome}: {hex(valor)}"
-                for nome, valor in regs.items()
-            )
-        )
-
-    emu_state = resultado_final.get(
-        "trace_execucao"
-    )
-
-    if (
-        emu_state is not None
-        and emu_state.trace
-    ):
-
-        linhas.extend(
-            [
-                "",
-                "=== TRACE DE EXECUÇÃO E MEMÓRIA ===",
-                "",
-            ]
-        )
-
-        for trace in emu_state.trace:
-
-            esp_after = (
-                hex(trace.esp_after)
-                if trace.esp_after is not None
-                else "N/A"
-            )
-
-            eip_after = (
-                hex(trace.eip_after)
-                if trace.eip_after is not None
-                else "N/A"
-            )
-
-            linhas.append(
-                (
-                    f"[{trace.step_index:03}] "
-                    f"EIP: {hex(trace.eip)} -> {eip_after} | "
-                    f"ESP: {hex(trace.esp_before)} -> {esp_after} | "
-                    f"ASM: {trace.asm_context}"
-                )
-            )
-
-            for mem in trace.mem_accesses:
-
-                op = (
-                    "WRITE"
-                    if mem.is_write
-                    else "READ"
-                )
-
-                loc = (
-                    "STACK"
-                    if mem.is_stack
-                    else "DATA"
-                )
-
-                linhas.append(
-                    (
-                        f"      -> {op} [{loc}]: "
-                        f"Addr {hex(mem.address)} | "
-                        f"Size {mem.size} | "
-                        f"Val {hex(mem.value)}"
-                    )
-                )
+                linhas.append(f"OPT{option_index}:" + ",".join(gadgets))
+        linhas.append("")
 
     return "\n".join(linhas)
 
 
-def salvar_resultado(
-    resultado_texto: str,
+# ============================================================
+# SELEÇÕES
+# ============================================================
+
+def extrair_selecoes_compactas(raw: Any) -> List[int]:
+    if not isinstance(raw, dict):
+        raise ValueError("Resposta da Fase 2 não é objeto.")
+    selections = raw.get("s")
+    if not isinstance(selections, list):
+        raise ValueError("'s' não é lista.")
+
+    result = []
+    for value in selections:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("Cada valor de 's' deve ser inteiro.")
+        if value < 0:
+            raise ValueError("Índice negativo em 's'.")
+        result.append(value)
+    return result
+
+
+def validar_selecoes_compactas(
+    selections: List[int],
+    steps: List[TargetStep],
+    cache_blocos: Dict[int, List[Dict[str, Any]]],
+) -> Dict[int, List[Dict[str, Any]]]:
+
+    if len(selections) != len(steps):
+        raise ValueError(f"'s' possui {len(selections)} elementos, mas existem {len(steps)} passos.")
+
+    selected_options = {}
+    for step, option_index in zip(steps, selections):
+        options = cache_blocos.get(step.index, [])
+        if not options:
+            raise ValueError(f"Passo {step.index}: não há opções válidas.")
+        if option_index < 0 or option_index >= len(options):
+            raise ValueError(f"Passo {step.index}: opção {option_index} inexistente.")
+
+        selected_options[step.index] = options[option_index]["sequencia_gadgets"]
+
+    return selected_options
+
+
+# ============================================================
+# DECODIFICAÇÃO DO LAYOUT
+# ============================================================
+
+def decodificar_layout_compacto(
+    raw_layout: Any,
+    selected_options: Dict[int, List[Dict[str, Any]]],
+    gadget_by_id: Dict[str, GadgetInfo],
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+
+    errors = []
+    layout = []
+
+    if not isinstance(raw_layout, list):
+        return ([], ["'l' não é uma lista."])
+
+    for slot, item in enumerate(raw_layout):
+        if not isinstance(item, list) or not item:
+            errors.append(f"Slot {slot}: item vazio/inválido.")
+            continue
+
+        tipo = item[0]
+
+        if tipo == "G":
+            if len(item) != 3:
+                errors.append(f"Slot {slot}: G deve ser [G, passo, posição].")
+                continue
+            try:
+                step_index, position = int(item[1]), int(item[2])
+            except (ValueError, TypeError):
+                errors.append(f"Slot {slot}: passo/posição inválidos.")
+                continue
+
+            seq = selected_options.get(step_index)
+            if seq is None:
+                errors.append(f"Slot {slot}: passo {step_index} não existe.")
+                continue
+            if position < 0 or position >= len(seq):
+                errors.append(f"Slot {slot}: posição {position} inválida para o passo {step_index}.")
+                continue
+
+            gadget_id = seq[position]["id"]
+            info = gadget_by_id.get(gadget_id)
+
+            if info is None:
+                errors.append(f"Slot {slot}: gadget {gadget_id} não existe no catálogo.")
+                continue
+
+            layout.append({
+                "slot": slot,
+                "passo_origem": step_index,
+                "posicao_origem": position,
+                "type": "GADGET_ADDR",
+                "gadget_id": info.gadget_id,
+                "address": info.address,
+                "valor_hex": hex32(info.address),
+                "asm": info.asm,
+            })
+            continue
+
+        if tipo in ("D", "P"):
+            if len(item) != 2:
+                errors.append(f"Slot {slot}: {tipo} deve possuir 2 campos.")
+                continue
+            try:
+                value = parse_uint32(item[1])
+            except ValueError as exc:
+                errors.append(f"Slot {slot}: {exc}")
+                continue
+
+            layout.append({
+                "slot": slot,
+                "passo_origem": None,
+                "posicao_origem": None,
+                "type": "STACK_DATA" if tipo == "D" else "PADDING_DUMMY",
+                "gadget_id": None,
+                "address": None,
+                "valor_hex": hex32(value),
+                "asm": None,
+            })
+            continue
+
+        errors.append(f"Slot {slot}: tipo desconhecido {tipo!r}.")
+
+    return (layout, errors)
+
+
+def normalizar_resposta_fase2_compacta(
+    raw: Any,
+    steps: List[TargetStep],
+    cache_blocos: Dict[int, List[Dict[str, Any]]],
+    gadget_by_id: Dict[str, GadgetInfo],
+) -> Tuple[List[int], Dict[int, List[Dict[str, Any]]], List[Dict[str, Any]], List[str]]:
+
+    errors = []
+    selections = extrair_selecoes_compactas(raw)
+
+    try:
+        selected_options = validar_selecoes_compactas(selections, steps, cache_blocos)
+    except ValueError as exc:
+        errors.append(str(exc))
+        return (selections, {}, [], errors)
+
+    layout, layout_errors = decodificar_layout_compacto(raw.get("l"), selected_options, gadget_by_id)
+    errors.extend(layout_errors)
+
+    if not layout:
+        errors.append("Layout vazio.")
+    elif layout[0]["type"] != "GADGET_ADDR":
+        errors.append("O primeiro item de 'l' deve ser GADGET_ADDR.")
+
+    return (selections, selected_options, layout, errors)
+
+
+# ============================================================
+# VALIDAÇÃO DA SEQUÊNCIA
+# ============================================================
+
+def validar_integridade_sequencias(
+    steps: List[TargetStep],
+    selections: List[int],
+    cache_blocos: Dict[int, List[Dict[str, Any]]],
+    layout: List[Dict[str, Any]],
+) -> List[str]:
+
+    errors = []
+    if len(selections) != len(steps):
+        errors.append("Quantidade de seleções incompatível.")
+        return errors
+
+    for step, option_index in zip(steps, selections):
+        options = cache_blocos.get(step.index, [])
+        if option_index < 0 or option_index >= len(options):
+            continue
+
+        expected = [gadget["id"] for gadget in options[option_index]["sequencia_gadgets"]]
+        actual = [
+            item["gadget_id"] for item in layout
+            if item["type"] == "GADGET_ADDR" and item["passo_origem"] == step.index
+        ]
+
+        if actual != expected:
+            errors.append(f"Passo {step.index}: gadgets no layout {actual} diferem da sequência selecionada {expected}.")
+
+    return errors
+
+
+# ============================================================
+# VALIDAÇÃO MECÂNICA SEMÂNTICA DOS D CONCRETOS (NOVA)
+# ============================================================
+
+def encontrar_item_por_slot(layout: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
+    return {item["slot"]: item for item in layout}
+
+
+def validar_fluxo_semantico_dados_concretos(
+    steps: List[TargetStep],
+    selections: List[int],
+    cache_blocos: Dict[int, List[Dict[str, Any]]],
+    layout: List[Dict[str, Any]],
+    gadget_by_id: Dict[str, GadgetInfo],
+) -> List[str]:
+    """
+    Usa o JSON semântico ('value_flow_structured') para impor que
+    os requisitos do passo foram alocados nos slots físicos corretos.
+    Rejeita a resposta da LLM se os 'D' fornecidos descumprirem as restrições físicas.
+    """
+    errors = []
+    by_slot = encontrar_item_por_slot(layout)
+
+    for step, option_index in zip(steps, selections):
+        options = cache_blocos.get(step.index, [])
+        if option_index < 0 or option_index >= len(options):
+            continue
+
+        sequence = options[option_index]["sequencia_gadgets"]
+        physical_gadgets = [
+            item for item in layout
+            if item["type"] == "GADGET_ADDR" and item["passo_origem"] == step.index
+        ]
+
+        for position, gadget in enumerate(sequence):
+            matching = [item for item in physical_gadgets if item["posicao_origem"] == position]
+            if not matching:
+                continue
+
+            gadget_item = matching[0]
+            info = gadget_by_id.get(gadget_item["gadget_id"])
+            if not info:
+                continue
+
+            flow = info.semantic.get("value_flow_structured", {})
+
+            for req_reg, req_val in step.stack_data.items():
+                if req_reg in flow:
+                    expr = flow[req_reg]
+                    if isinstance(expr, list) and len(expr) == 2 and expr[0] == "STACK":
+                        slot_offset = expr[1]
+                        # slot do gadget + 1 + offset lógico apontado na semântica
+                        data_slot = gadget_item["slot"] + 1 + slot_offset
+                        data_item = by_slot.get(data_slot)
+
+                        if data_item is None:
+                            errors.append(
+                                f"Passo {step.index}: {info.gadget_id} exige {req_reg} "
+                                f"do Slot {data_slot} (S[{slot_offset}]), mas o layout é muito curto."
+                            )
+                            continue
+
+                        if data_item["type"] == "PADDING_DUMMY":
+                            errors.append(
+                                f"Passo {step.index}: {info.gadget_id} aloca {req_reg} de S[{slot_offset}], "
+                                f"que exige valor {hex32(req_val)}. O slot {data_slot} não pode ser PADDING (P)."
+                            )
+                            continue
+
+                        if data_item["type"] != "STACK_DATA":
+                            errors.append(
+                                f"Passo {step.index}: {info.gadget_id} exige STACK_DATA em S[{slot_offset}], "
+                                f"mas há um {data_item['type']} no slot físico {data_slot}."
+                            )
+                            continue
+
+                        actual_val = parse_uint32(data_item["valor_hex"])
+                        if actual_val != req_val:
+                            errors.append(
+                                f"Passo {step.index}: A semântica de {info.gadget_id} extrai {req_reg} "
+                                f"de S[{slot_offset}]. O requisito é {hex32(req_val)}, mas a LLM alocou "
+                                f"{hex32(actual_val)} no slot físico correspondente ({data_slot})."
+                            )
+
+    return errors
+
+
+def validar_d_sem_justificativa(
+    layout: List[Dict[str, Any]],
+    gadget_by_id: Dict[str, GadgetInfo],
+) -> List[str]:
+    """
+    Substitui a análise regex de ASM. Utiliza a informação de `stack_delta`
+    da Fase 1 para descobrir se um D está fora do alcance lógico do gadget anterior.
+    """
+    errors = []
+    by_slot = encontrar_item_por_slot(layout)
+    ultimo_gadget_slot = -1
+    ultimo_gadget_info = None
+
+    for slot in sorted(by_slot.keys()):
+        item = by_slot[slot]
+
+        if item["type"] == "GADGET_ADDR":
+            ultimo_gadget_slot = slot
+            ultimo_gadget_info = gadget_by_id.get(item["gadget_id"])
+            continue
+
+        if item["type"] == "STACK_DATA" and ultimo_gadget_info:
+            delta_bytes = ultimo_gadget_info.semantic.get("stack_delta", 0)
+            delta_slots = delta_bytes // 4
+            
+            # Se a LLM aloca um dado físico alem do alcance do frame consumido pelo gadget,
+            # ele fica solto e é uma anomalia (ou deveria ser Padding se fosse lixo da pilha)
+            limite_consumo = ultimo_gadget_slot + 1 + delta_slots
+            
+            if slot >= limite_consumo:
+                errors.append(
+                    f"Slot {slot}: STACK_DATA {item['valor_hex']} está solto. "
+                    f"O gadget {ultimo_gadget_info.gadget_id} (Slot {ultimo_gadget_slot}) "
+                    f"consome apenas até o slot físico {limite_consumo - 1} (Δ{delta_bytes})."
+                )
+
+    return errors
+
+
+# ============================================================
+# ASSEMBLY
+# ============================================================
+
+def compilar_assembly(asm: str) -> bytes:
+    texto = asm.strip()
+    texto = re.sub(r"\bDWORD PTR DS:", "DWORD PTR ", texto, flags=re.IGNORECASE)
+    texto = texto.replace(";", "\n")
+
+    ks = keystone.Ks(keystone.KS_ARCH_X86, keystone.KS_MODE_32)
+    encoding, _ = ks.asm(texto)
+
+    if not encoding:
+        raise ValueError(f"Keystone não gerou bytes para: {asm}")
+
+    return bytes(encoding)
+
+
+def mapear_pagina_se_necessario(
+    mu: Uc, paginas_mapeadas: Set[int], address: int, permissions: int
 ) -> None:
+    page = address & ~(PAGE_SIZE - 1)
+    if page in paginas_mapeadas:
+        return
+    mu.mem_map(page, PAGE_SIZE, permissions)
+    paginas_mapeadas.add(page)
 
-    with open(
-        ARQUIVO_SAIDA,
-        "w",
-        encoding="utf-8",
-    ) as arquivo:
 
-        arquivo.write(
-            resultado_texto
+def mapear_stack(mu: Uc, env: EmulationEnvironment) -> Tuple[int, int]:
+    map_start = (env.stack_base - env.stack_headroom) & ~(PAGE_SIZE - 1)
+    map_end = (env.stack_base + env.stack_size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+    map_size = map_end - map_start
+
+    if map_size <= 0:
+        raise ValueError("Tamanho de stack inválido.")
+
+    mu.mem_map(map_start, map_size, UC_PROT_READ | UC_PROT_WRITE)
+    return (map_start, map_end)
+
+
+# ============================================================
+# ESTADO FINAL
+# ============================================================
+
+def registrar_estado_final(mu: Uc) -> Dict[str, int]:
+    state = {}
+    registers = {
+        "EAX": UC_X86_REG_EAX,
+        "EBX": UC_X86_REG_EBX,
+        "ECX": UC_X86_REG_ECX,
+        "EDX": UC_X86_REG_EDX,
+        "ESI": UC_X86_REG_ESI,
+        "EDI": UC_X86_REG_EDI,
+        "EBP": UC_X86_REG_EBP,
+    }
+
+    for reg, const in registers.items():
+        state[reg] = mu.reg_read(const) & 0xFFFFFFFF
+
+    state["EIP"] = mu.reg_read(UC_X86_REG_EIP) & 0xFFFFFFFF
+    state["ESP"] = mu.reg_read(UC_X86_REG_ESP) & 0xFFFFFFFF
+    return state
+
+
+# ============================================================
+# POSTCONDITIONS
+# ============================================================
+
+def validar_postconditions_finais(
+    final_state: Dict[str, int], steps: List[TargetStep]
+) -> List[str]:
+    errors = []
+    expected = {}
+
+    for step in steps:
+        for key, value in step.postconditions.items():
+            if key in ("EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP") and isinstance(value, int):
+                expected[key] = value
+
+    for reg, expected_value in expected.items():
+        actual_value = final_state.get(reg)
+        if actual_value is None:
+            errors.append(f"{reg}: estado final indisponível.")
+            continue
+        if actual_value != expected_value:
+            errors.append(f"{reg}: Esperado {hex32(expected_value)}, obtido {hex32(actual_value)}.")
+
+    return errors
+
+
+# ============================================================
+# EMULAÇÃO UNICORN
+# ============================================================
+
+def emular_layout(
+    layout: List[Dict[str, Any]],
+    gadget_by_id: Dict[str, GadgetInfo],
+    env: EmulationEnvironment,
+    steps: List[TargetStep],
+) -> Tuple[EmulatorState, Dict[str, int], List[str], bool]:
+
+    errors = []
+    trace = []
+    current_instruction = None
+    reason = None
+
+    mu = Uc(UC_ARCH_X86, UC_MODE_32)
+    paginas_mapeadas = set()
+
+    mu.mem_map(SENTINEL_ADDRESS, PAGE_SIZE, UC_PROT_READ | UC_PROT_EXEC)
+    paginas_mapeadas.add(SENTINEL_ADDRESS)
+
+    stack_map_start, stack_map_end = mapear_stack(mu, env)
+
+    for reg, const in {
+        "EAX": UC_X86_REG_EAX,
+        "EBX": UC_X86_REG_EBX,
+        "ECX": UC_X86_REG_ECX,
+        "EDX": UC_X86_REG_EDX,
+        "ESI": UC_X86_REG_ESI,
+        "EDI": UC_X86_REG_EDI,
+        "EBP": UC_X86_REG_EBP,
+    }.items():
+        mu.reg_write(const, env.initial_registers.get(reg, 0))
+
+    for addr, value in env.memory.items():
+        mapear_pagina_se_necessario(mu, paginas_mapeadas, addr, UC_PROT_READ | UC_PROT_WRITE)
+        mu.mem_write(addr, struct.pack("<I", value & 0xFFFFFFFF))
+
+    compiled = {}
+    gadget_map = {}
+
+    for info in gadget_by_id.values():
+        try:
+            code = compilar_assembly(info.asm)
+        except Exception as exc:
+            errors.append(f"{info.gadget_id}: erro no assembly: {exc}")
+            continue
+
+        compiled[info.address] = code
+        gadget_map[info.address] = info
+
+        start_page = info.address & ~(PAGE_SIZE - 1)
+        end_address = info.address + len(code) - 1
+        end_page = end_address & ~(PAGE_SIZE - 1)
+        
+        page = start_page
+        while page <= end_page:
+            mapear_pagina_se_necessario(mu, paginas_mapeadas, page, UC_PROT_READ | UC_PROT_EXEC)
+            page += PAGE_SIZE
+
+        mu.mem_write(info.address, code)
+
+    if errors:
+        final_state = registrar_estado_final(mu)
+        return (
+            EmulatorState(
+                trace=trace,
+                current_instruction=None,
+                reason=TerminationReason.EMULATION_ERROR,
+                stack_base=env.stack_base,
+                stack_size=env.stack_size,
+                stack_map_start=stack_map_start,
+                stack_map_end=stack_map_end,
+                gadget_map=gadget_map,
+            ),
+            final_state,
+            errors,
+            False,
         )
 
-    print(
-        f"\n[OK] Relatório escrito em: "
-        f"'{ARQUIVO_SAIDA}'"
+    raw_stack = bytearray()
+    for item in layout:
+        value = parse_uint32(item["valor_hex"])
+        raw_stack.extend(struct.pack("<I", value))
+
+    raw_stack.extend(struct.pack("<I", SENTINEL_ADDRESS))
+
+    if len(raw_stack) > env.stack_size:
+        errors.append("Layout maior que stack_size.")
+        final_state = registrar_estado_final(mu)
+        return (
+            EmulatorState(
+                trace=trace,
+                current_instruction=None,
+                reason=TerminationReason.EMULATION_ERROR,
+                stack_base=env.stack_base,
+                stack_size=env.stack_size,
+                stack_map_start=stack_map_start,
+                stack_map_end=stack_map_end,
+                gadget_map=gadget_map,
+            ),
+            final_state,
+            errors,
+            False,
+        )
+
+    mu.mem_write(env.stack_base, bytes(raw_stack))
+
+    primeiro_gadget = parse_uint32(layout[0]["valor_hex"])
+    mu.reg_write(UC_X86_REG_ESP, (env.stack_base + 4) & 0xFFFFFFFF)
+
+    instruction_counter = {"value": 0}
+
+    def encontrar_asm(address: int) -> str:
+        info = gadget_map.get(address)
+        if info is not None:
+            return info.asm
+        for base, info in gadget_map.items():
+            code = compiled.get(base, b"")
+            if base <= address < base + len(code):
+                return "offset interno / instrução intermediária"
+        return "?"
+
+    def hook_code(uc, address, size, user_data):
+        nonlocal current_instruction
+        if current_instruction is not None:
+            current_instruction.eip_after = address & 0xFFFFFFFF
+            current_instruction.esp_after = uc.reg_read(UC_X86_REG_ESP) & 0xFFFFFFFF
+            trace.append(current_instruction)
+
+        current_instruction = InstructionTrace(
+            step_index=instruction_counter["value"],
+            eip=address & 0xFFFFFFFF,
+            esp_before=uc.reg_read(UC_X86_REG_ESP) & 0xFFFFFFFF,
+            esp_after=uc.reg_read(UC_X86_REG_ESP) & 0xFFFFFFFF,
+            eip_after=None,
+            asm_context=encontrar_asm(address),
+        )
+        instruction_counter["value"] += 1
+
+    def hook_mem(uc, access, address, size, value, user_data):
+        if current_instruction is None:
+            return
+        is_write = (access == UC_MEM_WRITE)
+        if access in (UC_MEM_READ, UC_MEM_FETCH):
+            try:
+                raw = uc.mem_read(address, size)
+                actual_value = int.from_bytes(raw, "little")
+            except Exception:
+                actual_value = 0
+        else:
+            actual_value = value & 0xFFFFFFFF
+
+        is_stack = (stack_map_start <= address < stack_map_end)
+        current_instruction.mem_accesses.append(
+            MemAccess(
+                is_write=is_write,
+                address=address & 0xFFFFFFFF,
+                size=size,
+                value=actual_value & 0xFFFFFFFF,
+                is_stack=is_stack,
+            )
+        )
+
+    def hook_mem_invalid(uc, access, address, size, value, user_data):
+        nonlocal reason
+        if access == UC_MEM_FETCH:
+            reason = TerminationReason.MEM_UNMAPPED_FETCH
+        elif access == UC_MEM_READ:
+            reason = TerminationReason.MEM_UNMAPPED_READ
+        elif access == UC_MEM_WRITE:
+            reason = TerminationReason.MEM_UNMAPPED_WRITE
+        else:
+            reason = TerminationReason.EMULATION_ERROR
+        return False
+
+    mu.hook_add(UC_HOOK_CODE, hook_code)
+    mu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, hook_mem)
+    mu.hook_add(UC_HOOK_MEM_INVALID, hook_mem_invalid)
+
+    try:
+        mu.emu_start(primeiro_gadget, SENTINEL_ADDRESS, count=MAX_INSTRUCOES_EMULACAO)
+    except UcError as exc:
+        errors.append(f"Exceção nativa: {exc}")
+
+    if current_instruction is not None:
+        current_instruction.esp_after = mu.reg_read(UC_X86_REG_ESP) & 0xFFFFFFFF
+        trace.append(current_instruction)
+
+    final_state = registrar_estado_final(mu)
+
+    if reason is None:
+        if final_state["EIP"] == SENTINEL_ADDRESS:
+            reason = TerminationReason.SUCCESS_SENTINEL
+        else:
+            reason = TerminationReason.TIMEOUT_INSTRUCTIONS
+
+    errors.extend(validar_postconditions_finais(final_state, steps))
+    success = reason == TerminationReason.SUCCESS_SENTINEL and not errors
+
+    return (
+        EmulatorState(
+            trace=trace,
+            current_instruction=current_instruction,
+            reason=reason,
+            stack_base=env.stack_base,
+            stack_size=env.stack_size,
+            stack_map_start=stack_map_start,
+            stack_map_end=stack_map_end,
+            gadget_map=gadget_map,
+        ),
+        final_state,
+        errors,
+        success,
     )
 
 
-# ==============================================================================
-# ENTRY POINT
-# ==============================================================================
+# ============================================================
+# AUDITORIA DA PILHA
+# ============================================================
+
+def auditar_consumo_stack(
+    layout: List[Dict[str, Any]],
+    emu_state: EmulatorState,
+) -> Tuple[Dict[int, Dict[str, Any]], List[str]]:
+
+    audit = {}
+    errors = []
+
+    for item in layout:
+        slot = item["slot"]
+        physical_address = emu_state.stack_base + slot * 4
+
+        entry = {"status": "NOT REACHED", "details": ""}
+
+        if slot == 0:
+            entry["status"] = "START_EIP"
+            entry["details"] = "Harness Boot"
+            audit[slot] = entry
+            continue
+
+        accesses = []
+        for trace in emu_state.trace:
+            for mem in trace.mem_accesses:
+                if mem.is_stack and mem.address == physical_address and mem.size == 4:
+                    accesses.append((trace, mem))
+
+        if accesses:
+            trace, mem = accesses[0]
+            if mem.is_write:
+                entry["status"] = "STACK_WRITE"
+                entry["details"] = f"write via EIP {hex32(trace.eip)}"
+            else:
+                if trace.eip_after is not None and trace.eip_after == mem.value:
+                    entry["status"] = "CONTROL_FLOW_TARGET"
+                    entry["details"] = f"via EIP: {hex32(trace.eip)}"
+                else:
+                    entry["status"] = "DATA_READ"
+                    entry["details"] = f"via EIP: {hex32(trace.eip)}"
+        else:
+            bypassed = False
+            for trace in emu_state.trace:
+                lo = min(trace.esp_before, trace.esp_after)
+                hi = max(trace.esp_before, trace.esp_after)
+                if lo <= physical_address < hi:
+                    bypassed = True
+                    break
+            if bypassed:
+                entry["status"] = "BYPASSED"
+                entry["details"] = "ESP atravessou a região do slot."
+            else:
+                entry["status"] = "NOT REACHED"
+                entry["details"] = "CPU nunca acessou este slot."
+
+        audit[slot] = entry
+
+        if item["type"] != "PADDING_DUMMY" and entry["status"] == "NOT REACHED":
+            errors.append(
+                f"FALHA LÓGICA: Slot {slot} declarado {item['type']}, "
+                f"mas a CPU nunca alcançou esse endereço."
+            )
+
+    return (audit, errors)
+
+
+# ============================================================
+# PROMPT DA FASE 2
+# ============================================================
+
+SYSTEM_FASE2 = """
+Você é responsável por sintetizar uma cadeia ROP x86 32-bit.
+
+Você deve:
+1. selecionar exatamente uma opção por STEP usando `s`;
+2. construir a ordem física completa da pilha usando `l`.
+
+Formatos permitidos em `l`:
+["G", passo, posição] -> Endereço de um gadget
+["D", "0x..."]        -> Dados concretos para registradores
+["P", "0x..."]        -> Padding (lixo na pilha)
+
+A representação semântica mostra:
+- REG<-S[0]   : O registrador recebe o valor do slot físico imediatamente após o gadget.
+- Δ8          : Stack Delta (quantos bytes a pilha se move).
+
+REGRAS CRÍTICAS DE LAYOUT ROP:
+1. O endereço do próximo gadget ("G") DEVE ser colocado exatamente no slot onde a instrução RET do gadget atual vai ler.
+2. Na prática, isso significa que o próximo "G" entra IMEDIATAMENTE após os "D" consumidos pelo gadget atual.
+3. NUNCA insira um "P" (Padding) aleatório entre o "D" e o próximo "G". Se você colocar um "P" (ex: 0x00000000) onde o RET espera o próximo endereço, a CPU executará 0x0 e a cadeia falhará (Segmentation Fault).
+4. Preserve a ordem lógica e cumpra todos os requisitos de REQ.
+
+Retorne somente JSON. Formato:
+{
+  "s": [0, 0, ...],
+  "l": [
+    ["G", 1, 0],
+    ["D", "0x..."],
+    ["G", 2, 0]
+  ]
+}
+"""
+
+def construir_prompt_fase2(contexto_compacto: str) -> str:
+    return f"""
+CONTEXTO COMPACTO:
+
+{contexto_compacto}
+
+REGRAS DE CONSTRUÇÃO DO LAYOUT:
+
+Exemplo de lógica:
+STEP 1
+REQ:ECX=0x5d511358
+OPT0:0:G0004914[ECX<-S[0];RET:0;Δ8]
+
+Layout CORRETO:
+["G", 1, 0]           <-- Endereço do gadget
+["D", "0x5d511358"]   <-- S[0] consumido pelo POP ECX
+["G", 2, 0]           <-- O próximo G entra EXATAMENTE aqui, lido pelo RET.
+
+Layout ERRADO (NÃO FAÇA ISSO):
+["G", 1, 0]
+["D", "0x5d511358"]
+["P", "0x00000000"]   <-- ERRO FATAL: O RET vai ler isso e a CPU vai travar!
+["G", 2, 0]
+
+- Use "P" APENAS se o gadget possuir um RET N (ex: RET:4) ou ADD_ESP exigindo que o hardware pule slots reais. Para um RET normal (RET:0), empilhe o próximo G imediatamente.
+- Não reutilize valores de um STEP em outro.
+- Não explique a resposta. Retorne somente o JSON.
+"""
+
+
+# ============================================================
+# FASE 2
+# ============================================================
+
+def executar_fase2(
+    client: Groq,
+    steps: List[TargetStep],
+    cache_blocos: Dict[int, List[Dict[str, Any]]],
+    gadget_by_id: Dict[str, GadgetInfo],
+    env: EmulationEnvironment,
+) -> Dict[str, Any]:
+
+    print("\n--- FASE 2: SÍNTESE DA PILHA COM EMULAÇÃO UNICORN ---")
+    contexto_compacto = construir_contexto_compacto(steps, cache_blocos, gadget_by_id)
+
+    print("\n=== CONTEXTO COMPACTO DA FASE 2 ===")
+    print(contexto_compacto)
+
+    base_prompt = construir_prompt_fase2(contexto_compacto)
+    ultima_resposta = None
+    ultima_layout = []
+    ultima_audit = {}
+    ultima_emu = None
+    ultimo_estado = {}
+    erros_finais = []
+    total_rodadas = 1 + MAX_REFLEXION_LOOPS
+
+    for rodada in range(total_rodadas):
+        if rodada == 0:
+            prompt_rodada = base_prompt
+        else:
+            prompt_rodada = (
+                base_prompt
+                + "\n\nFEEDBACK DA RODADA ANTERIOR:\n"
+                + "\n".join(f"- {error}" for error in erros_finais)
+            )
+
+        print(f"\n[LLM] Prompt em caracteres: {len(prompt_rodada)}")
+
+        raw = executar_chamada_llm(
+            client=client,
+            modelo=MODELO_FASE2,
+            system_prompt=SYSTEM_FASE2,
+            user_prompt=prompt_rodada,
+            max_tokens=900,
+        )
+
+        ultima_resposta = raw
+
+        print("\n=== RESPOSTA BRUTA DA FASE 2 ===")
+        print(json.dumps(raw, indent=2, ensure_ascii=False))
+
+        # ----------------------------------------------------
+        # NORMALIZAÇÃO
+        # ----------------------------------------------------
+        try:
+            (
+                selections,
+                selected_options,
+                layout,
+                normalize_errors,
+            ) = normalizar_resposta_fase2_compacta(raw, steps, cache_blocos, gadget_by_id)
+        except Exception as exc:
+            selections = []
+            selected_options = {}
+            layout = []
+            normalize_errors = [str(exc)]
+
+        errors = list(normalize_errors)
+
+        # ----------------------------------------------------
+        # VALIDAÇÃO 1: Integridade das sequências
+        # ----------------------------------------------------
+        if not errors:
+            errors.extend(
+                validar_integridade_sequencias(steps, selections, cache_blocos, layout)
+            )
+
+        # ----------------------------------------------------
+        # VALIDAÇÃO 2: Semântica rígida via JSON
+        # (Substitui análise Regex de POP)
+        # ----------------------------------------------------
+        if not errors:
+            errors.extend(
+                validar_fluxo_semantico_dados_concretos(steps, selections, cache_blocos, layout, gadget_by_id)
+            )
+
+        # ----------------------------------------------------
+        # VALIDAÇÃO 3: D solto/anômalo via 'stack_delta'
+        # ----------------------------------------------------
+        if not errors:
+            errors.extend(
+                validar_d_sem_justificativa(layout, gadget_by_id)
+            )
+
+        # ----------------------------------------------------
+        # FALHA ANTES DO UNICORN
+        # ----------------------------------------------------
+        if errors:
+            erros_finais = errors
+            ultima_layout = layout
+            print("\n[!] Falhas ANTES da emulação:")
+            for error in errors:
+                print(f"    - {error}")
+            if rodada + 1 < total_rodadas:
+                continue
+            break
+
+        # ----------------------------------------------------
+        # UNICORN
+        # ----------------------------------------------------
+        (
+            emu_state,
+            final_state,
+            emu_errors,
+            emu_success,
+        ) = emular_layout(layout=layout, gadget_by_id=gadget_by_id, env=env, steps=steps)
+
+        ultima_emu = emu_state
+        ultima_layout = layout
+        ultimo_estado = final_state
+
+        # ----------------------------------------------------
+        # AUDITORIA
+        # ----------------------------------------------------
+        audit, audit_errors = auditar_consumo_stack(layout, emu_state)
+        ultima_audit = audit
+
+        errors = list(emu_errors) + list(audit_errors)
+
+        if errors:
+            print("\n[!] Divergências/Falhas na Execução:")
+            for error in errors:
+                print(f"    - {error}")
+
+        if emu_success and not errors:
+            return {
+                "success": True,
+                "selections": selections,
+                "layout": layout,
+                "raw": raw,
+                "emu_state": emu_state,
+                "final_state": final_state,
+                "audit": audit,
+                "errors": [],
+            }
+
+        erros_finais = errors
+        if rodada + 1 < total_rodadas:
+            continue
+        break
+
+    return {
+        "success": False,
+        "selections": (
+            ultima_resposta.get("s", []) if isinstance(ultima_resposta, dict) else []
+        ),
+        "layout": ultima_layout,
+        "raw": ultima_resposta,
+        "emu_state": ultima_emu,
+        "final_state": ultimo_estado,
+        "audit": ultima_audit,
+        "errors": erros_finais,
+    }
+
+
+# ============================================================
+# RELATÓRIO
+# ============================================================
+
+def imprimir_resultado(resultado: Dict[str, Any]) -> str:
+    lines = []
+    success = resultado.get("success", False)
+    lines.append("=== STATUS FINAL: " + ("VALIDADO" if success else "NÃO VALIDADO") + " ===")
+
+    layout = resultado.get("layout", [])
+    audit = resultado.get("audit", {})
+    emu_state = resultado.get("emu_state")
+    stack_base = emu_state.stack_base if emu_state is not None else STACK_BASE
+
+    lines.append("\n=== LAYOUT PROPOSTO PELO MODELO vs. AUDITORIA CONCRETA ===")
+    lines.append("Slot  | Tipo           | Endereço Físico  | Valor (Hex)  | Auditoria de Hardware                | Detalhes")
+    lines.append("-" * 128)
+
+    for item in layout:
+        slot = item["slot"]
+        physical = stack_base + slot * 4
+        audit_item = audit.get(slot, {"status": "SEM AUDITORIA", "details": ""})
+
+        lines.append(
+            f"{slot:<5} | {item['type']:<14} | {hex32(physical):<16} | {item['valor_hex']:<12} | "
+            f"{audit_item['status']:<34} | {audit_item['details']}"
+        )
+
+    errors = resultado.get("errors", [])
+    if errors:
+        lines.append("\n=== ERROS / FALHAS LÓGICAS ===")
+        for error in errors:
+            lines.append(f"- {error}")
+
+    final_state = resultado.get("final_state", {})
+    if final_state:
+        lines.append("\n=== ESTADO FINAL DA CPU ===")
+        for reg in ("EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP"):
+            lines.append(f"{reg}: {hex32(final_state.get(reg, 0))}")
+        lines.append(f"EIP: {hex32(final_state.get('EIP', 0))}")
+        lines.append(f"ESP: {hex32(final_state.get('ESP', 0))}")
+
+    if emu_state is not None:
+        lines.append("\n=== TRACE DE EXECUÇÃO E MEMÓRIA ===")
+        for trace in emu_state.trace:
+            lines.append(
+                f"\n[{trace.step_index:03d}] "
+                f"EIP: {hex32(trace.eip)} -> {hex32(trace.eip_after or trace.eip)} | "
+                f"ESP: {hex32(trace.esp_before)} -> {hex32(trace.esp_after)} | "
+                f"ASM: {trace.asm_context}"
+            )
+            for mem in trace.mem_accesses:
+                operation = "WRITE" if mem.is_write else "READ"
+                region = "STACK" if mem.is_stack else "MEM"
+                lines.append(
+                    f"      -> {operation} [{region}]: "
+                    f"Addr {hex32(mem.address)} | Size {mem.size} | Val {hex32(mem.value)}"
+                )
+
+    raw = resultado.get("raw")
+    if isinstance(raw, dict):
+        lines.append("\n=== REPRESENTAÇÃO COMPACTA PRODUZIDA PELO LLM ===")
+        lines.append("\nSeleções:\n" + json.dumps(raw.get("s", []), ensure_ascii=False))
+        lines.append("\nLayout compacto:\n" + json.dumps(raw.get("l", []), ensure_ascii=False))
+
+    return "\n".join(lines)
+
+
+def salvar_resultado(texto: str) -> None:
+    Path(ARQUIVO_SAIDA).write_text(texto, encoding="utf-8")
+    print(f"\n[OK] Relatório escrito em: '{ARQUIVO_SAIDA}'")
+
+
+# ============================================================
+# MAIN
+# ============================================================
 
 def main() -> None:
+    print("==================================================")
+    print(" SÍNTESE E VALIDAÇÃO x86 32-bit (Semântica JSON)")
+    print("==================================================")
 
-    print(
-        "=================================================="
-    )
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise RuntimeError("GROQ_API_KEY não está definida.")
 
-    print(
-        " SÍNTESE E VALIDAÇÃO BLINDADA x86 "
-        "(AUDITORIA TOTAL)"
-    )
+    client = Groq(api_key=api_key)
+    print("[*] Cliente Groq conectado com sucesso.")
 
-    print(
-        "=================================================="
-    )
+    if not CAMINHO_TODOS_BLOCOS.exists():
+        raise FileNotFoundError(CAMINHO_TODOS_BLOCOS)
+    if not CAMINHO_CADEIA_ALVO.exists():
+        raise FileNotFoundError(CAMINHO_CADEIA_ALVO)
+    if not CAMINHO_AMBIENTE.exists():
+        raise FileNotFoundError(CAMINHO_AMBIENTE)
 
-    # --------------------------------------------------------------------------
-    # Arquivos
-    # --------------------------------------------------------------------------
+    env = carregar_ambiente(CAMINHO_AMBIENTE)
 
-    validar_arquivos_entrada(
-        incluir_ambiente=True
-    )
+    (candidates_by_step, gadget_by_id, gadget_by_address) = carregar_catalogo(CAMINHO_TODOS_BLOCOS)
+    print(f"[*] Gadgets carregados: {len(gadget_by_id)}")
 
-    # --------------------------------------------------------------------------
-    # Ambiente
-    # --------------------------------------------------------------------------
+    steps = extrair_target_steps(CAMINHO_CADEIA_ALVO)
+    print(f"[*] Passos da cadeia alvo: {len(steps)}")
+    print("\n[*] STACK_DATA por passo:")
+    for step in steps:
+        values = {reg: hex32(value) for reg, value in step.stack_data.items()}
+        print(f"  Passo {step.index}: {json.dumps(values, ensure_ascii=False)}")
 
-    ambiente = (
-        EmulationEnvironment.from_json(
-            CAMINHO_AMBIENTE
-        )
-    )
+    print("\n--- FASE 1: BUSCA DE EQUIVALÊNCIA SEMÂNTICA ---")
+    cache_blocos = executar_fase1(client=client, steps=steps, candidates_by_step=candidates_by_step, gadget_by_id=gadget_by_id)
 
-    # --------------------------------------------------------------------------
-    # API
-    # --------------------------------------------------------------------------
+    resultado = executar_fase2(client=client, steps=steps, cache_blocos=cache_blocos, gadget_by_id=gadget_by_id, env=env)
 
-    cliente = criar_cliente_groq()
-
-    # --------------------------------------------------------------------------
-    # Catálogo
-    # --------------------------------------------------------------------------
-
-    (
-        candidatos_por_passo,
-        mapa_gadgets,
-        gadgets_por_id,
-    ) = carregar_catalogo(
-        CAMINHO_TODOS_BLOCOS
-    )
-
-    print(
-        f"[*] Gadgets carregados: "
-        f"{len(gadgets_por_id)}"
-    )
-
-    # --------------------------------------------------------------------------
-    # Cadeia alvo
-    # --------------------------------------------------------------------------
-
-    cadeia_original = (
-        carregar_cadeia_alvo(
-            CAMINHO_CADEIA_ALVO
-        )
-    )
-
-    print(
-        f"[*] Passos da cadeia alvo: "
-        f"{len(cadeia_original)}"
-    )
-
-    # --------------------------------------------------------------------------
-    # Postconditions finais
-    # --------------------------------------------------------------------------
-
-    postcondicoes = (
-        extrair_postconditions(
-            cadeia_original
-        )
-    )
-
-    print(
-        "[*] Postconditions finais:"
-    )
-
-    for reg, valor in sorted(
-        postcondicoes.items()
-    ):
-
-        print(
-            f"    {reg} == "
-            f"0x{valor:08x}"
-        )
-
-    # --------------------------------------------------------------------------
-    # FASE 1
-    # --------------------------------------------------------------------------
-
-    cache = executar_fase1(
-        cliente,
-        cadeia_original,
-        candidatos_por_passo,
-        gadgets_por_id,
-    )
-
-    # --------------------------------------------------------------------------
-    # FASE 2
-    # --------------------------------------------------------------------------
-    resultado_final = executar_fase2(
-        cliente,
-        cadeia_original,
-        cache,
-        mapa_gadgets,
-        gadgets_por_id,
-        postcondicoes,
-        ambiente,
-    )
-
-    # --------------------------------------------------------------------------
-    # Relatório
-    # --------------------------------------------------------------------------
-
-    texto = gerar_relatorio(
-        resultado_final,
-        ambiente.stack_base,
-    )
-
-    print(
-        f"\n{texto}"
-    )
-
-    salvar_resultado(
-        texto
-    )
+    relatorio = imprimir_resultado(resultado)
+    print(relatorio)
+    salvar_resultado(relatorio)
 
 
 if __name__ == "__main__":
