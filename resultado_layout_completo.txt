@@ -4,27 +4,28 @@
 Slot  | Tipo           | Endereço Físico  | Valor (Hex)  | Auditoria de Hardware                | Detalhes
 --------------------------------------------------------------------------------------------------------------------------------
 0     | GADGET_ADDR    | 0x10000000       | 0x77bff519   | START_EIP                          | Harness Boot
-1     | STACK_DATA     | 0x10000004       | 0x5d511358   | DATA_READ                          | via EIP: 0x77bff519
-2     | GADGET_ADDR    | 0x10000008       | 0x7e36927f   | CONTROL_FLOW_TARGET                | via EIP: 0x77bff51a
-3     | GADGET_ADDR    | 0x1000000c       | 0x7c94d192   | CONTROL_FLOW_TARGET                | via EIP: 0x7e369281
-4     | GADGET_ADDR    | 0x10000010       | 0x7c80df32   | CONTROL_FLOW_TARGET                | via EIP: 0x7c94d193
-5     | STACK_DATA     | 0x10000014       | 0x77eac62b   | DATA_READ                          | via EIP: 0x7c80df32
-6     | GADGET_ADDR    | 0x10000018       | 0x7c80997d   | CONTROL_FLOW_TARGET                | via EIP: 0x7c80df33
-7     | STACK_DATA     | 0x1000001c       | 0xfffffdff   | DATA_READ                          | via EIP: 0x7c80997d
-8     | GADGET_ADDR    | 0x10000020       | 0x7e39493b   | CONTROL_FLOW_TARGET                | via EIP: 0x7c80997e
-9     | GADGET_ADDR    | 0x10000024       | 0x7c9059c8   | CONTROL_FLOW_TARGET                | via EIP: 0x7e39493d
-10    | GADGET_ADDR    | 0x10000028       | 0x7c80997d   | CONTROL_FLOW_TARGET                | via EIP: 0x7c9059c9
-11    | STACK_DATA     | 0x1000002c       | 0xffffffc0   | DATA_READ                          | via EIP: 0x7c80997d
-12    | GADGET_ADDR    | 0x10000030       | 0x7e39493b   | CONTROL_FLOW_TARGET                | via EIP: 0x7c80997e
-13    | GADGET_ADDR    | 0x10000034       | 0x7c8409d4   | CONTROL_FLOW_TARGET                | via EIP: 0x7e39493d
-14    | GADGET_ADDR    | 0x10000038       | 0x77bff519   | CONTROL_FLOW_TARGET                | via EIP: 0x7c8409d5
-15    | STACK_DATA     | 0x1000003c       | 0x0124841e   | DATA_READ                          | via EIP: 0x77bff519
-16    | GADGET_ADDR    | 0x10000040       | 0x77c03b47   | CONTROL_FLOW_TARGET                | via EIP: 0x77bff51a
-17    | STACK_DATA     | 0x10000044       | 0x771b53c4   | DATA_READ                          | via EIP: 0x77c03b47
-18    | GADGET_ADDR    | 0x10000048       | 0x7c80165e   | CONTROL_FLOW_TARGET                | via EIP: 0x77c03b48
-19    | GADGET_ADDR    | 0x1000004c       | 0x7c80997d   | CONTROL_FLOW_TARGET                | via EIP: 0x7c80165e
-20    | STACK_DATA     | 0x10000050       | 0x90909090   | DATA_READ                          | via EIP: 0x7c80997d
-21    | GADGET_ADDR    | 0x10000054       | 0x77c3665f   | CONTROL_FLOW_TARGET                | via EIP: 0x7c80997e
+1     | PADDING_DUMMY  | 0x10000004       | 0x90909090   | NOT REACHED                        | CPU nunca acessou este slot.
+2     | STACK_DATA     | 0x10000008       | 0x5d511358   | DATA_READ                          | via EIP: 0x77bff519
+3     | GADGET_ADDR    | 0x1000000c       | 0x7e36927f   | CONTROL_FLOW_TARGET                | via EIP: 0x77bff51a
+4     | GADGET_ADDR    | 0x10000010       | 0x7c94d192   | CONTROL_FLOW_TARGET                | via EIP: 0x7e369281
+5     | GADGET_ADDR    | 0x10000014       | 0x7c80df32   | CONTROL_FLOW_TARGET                | via EIP: 0x7c94d193
+6     | STACK_DATA     | 0x10000018       | 0x77eac62b   | DATA_READ                          | via EIP: 0x7c80df32
+7     | GADGET_ADDR    | 0x1000001c       | 0x7c80997d   | CONTROL_FLOW_TARGET                | via EIP: 0x7c80df33
+8     | STACK_DATA     | 0x10000020       | 0xfffffdff   | DATA_READ                          | via EIP: 0x7c80997d
+9     | GADGET_ADDR    | 0x10000024       | 0x7e39493b   | CONTROL_FLOW_TARGET                | via EIP: 0x7c80997e
+10    | GADGET_ADDR    | 0x10000028       | 0x7c9059c8   | CONTROL_FLOW_TARGET                | via EIP: 0x7e39493d
+11    | GADGET_ADDR    | 0x1000002c       | 0x7c80997d   | CONTROL_FLOW_TARGET                | via EIP: 0x7c9059c9
+12    | STACK_DATA     | 0x10000030       | 0xffffffc0   | DATA_READ                          | via EIP: 0x7c80997d
+13    | GADGET_ADDR    | 0x10000034       | 0x7e39493b   | CONTROL_FLOW_TARGET                | via EIP: 0x7c80997e
+14    | GADGET_ADDR    | 0x10000038       | 0x7c8409d4   | CONTROL_FLOW_TARGET                | via EIP: 0x7e39493d
+15    | GADGET_ADDR    | 0x1000003c       | 0x77bff519   | CONTROL_FLOW_TARGET                | via EIP: 0x7c8409d5
+16    | STACK_DATA     | 0x10000040       | 0x0124841e   | DATA_READ                          | via EIP: 0x77bff519
+17    | GADGET_ADDR    | 0x10000044       | 0x77c03b47   | CONTROL_FLOW_TARGET                | via EIP: 0x77bff51a
+18    | STACK_DATA     | 0x10000048       | 0x771b53c4   | DATA_READ                          | via EIP: 0x77c03b47
+19    | GADGET_ADDR    | 0x1000004c       | 0x7c80165e   | CONTROL_FLOW_TARGET                | via EIP: 0x77c03b48
+20    | GADGET_ADDR    | 0x10000050       | 0x7c80997d   | CONTROL_FLOW_TARGET                | via EIP: 0x7c80165e
+21    | STACK_DATA     | 0x10000054       | 0x90909090   | DATA_READ                          | via EIP: 0x7c80997d
+22    | GADGET_ADDR    | 0x10000058       | 0x77c3665f   | CONTROL_FLOW_TARGET                | via EIP: 0x7c80997e
 
 === ERROS / FALHAS LÓGICAS ===
 - Exceção nativa: Invalid memory fetch (UC_ERR_FETCH_UNMAPPED)
@@ -38,98 +39,98 @@ ESI: 0x7c801ad4
 EDI: 0x771b53c4
 EBP: 0x77eac62b
 EIP: 0x771b53c4
-ESP: 0x1000003c
+ESP: 0x10000040
 
 === TRACE DE EXECUÇÃO E MEMÓRIA ===
 
-[000] EIP: 0x77bff519 -> 0x77bff51a | ESP: 0x10000004 -> 0x10000008 | ASM: pop ecx; ret
-      -> READ [STACK]: Addr 0x10000004 | Size 4 | Val 0x5d511358
+[000] EIP: 0x77bff519 -> 0x77bff51a | ESP: 0x10000008 -> 0x1000000c | ASM: pop ecx; ret
+      -> READ [STACK]: Addr 0x10000008 | Size 4 | Val 0x5d511358
 
-[001] EIP: 0x77bff51a -> 0x7e36927f | ESP: 0x10000008 -> 0x1000000c | ASM: offset interno / instrução intermediária
-      -> READ [STACK]: Addr 0x10000008 | Size 4 | Val 0x7e36927f
+[001] EIP: 0x77bff51a -> 0x7e36927f | ESP: 0x1000000c -> 0x10000010 | ASM: offset interno / instrução intermediária
+      -> READ [STACK]: Addr 0x1000000c | Size 4 | Val 0x7e36927f
 
-[002] EIP: 0x7e36927f -> 0x7e369281 | ESP: 0x1000000c -> 0x1000000c | ASM: mov eax, dword ptr [ecx]; ret
+[002] EIP: 0x7e36927f -> 0x7e369281 | ESP: 0x10000010 -> 0x10000010 | ASM: mov eax, dword ptr [ecx]; ret
       -> READ [MEM]: Addr 0x5d511358 | Size 4 | Val 0x7c801ad4
 
-[003] EIP: 0x7e369281 -> 0x7c94d192 | ESP: 0x1000000c -> 0x10000010 | ASM: offset interno / instrução intermediária
-      -> READ [STACK]: Addr 0x1000000c | Size 4 | Val 0x7c94d192
+[003] EIP: 0x7e369281 -> 0x7c94d192 | ESP: 0x10000010 -> 0x10000014 | ASM: offset interno / instrução intermediária
+      -> READ [STACK]: Addr 0x10000010 | Size 4 | Val 0x7c94d192
 
-[004] EIP: 0x7c94d192 -> 0x7c94d193 | ESP: 0x10000010 -> 0x10000010 | ASM: xchg esi, eax; ret
+[004] EIP: 0x7c94d192 -> 0x7c94d193 | ESP: 0x10000014 -> 0x10000014 | ASM: xchg esi, eax; ret
 
-[005] EIP: 0x7c94d193 -> 0x7c80df32 | ESP: 0x10000010 -> 0x10000014 | ASM: offset interno / instrução intermediária
-      -> READ [STACK]: Addr 0x10000010 | Size 4 | Val 0x7c80df32
+[005] EIP: 0x7c94d193 -> 0x7c80df32 | ESP: 0x10000014 -> 0x10000018 | ASM: offset interno / instrução intermediária
+      -> READ [STACK]: Addr 0x10000014 | Size 4 | Val 0x7c80df32
 
-[006] EIP: 0x7c80df32 -> 0x7c80df33 | ESP: 0x10000014 -> 0x10000018 | ASM: pop ebp; ret
-      -> READ [STACK]: Addr 0x10000014 | Size 4 | Val 0x77eac62b
+[006] EIP: 0x7c80df32 -> 0x7c80df33 | ESP: 0x10000018 -> 0x1000001c | ASM: pop ebp; ret
+      -> READ [STACK]: Addr 0x10000018 | Size 4 | Val 0x77eac62b
 
-[007] EIP: 0x7c80df33 -> 0x7c80997d | ESP: 0x10000018 -> 0x1000001c | ASM: offset interno / instrução intermediária
-      -> READ [STACK]: Addr 0x10000018 | Size 4 | Val 0x7c80997d
+[007] EIP: 0x7c80df33 -> 0x7c80997d | ESP: 0x1000001c -> 0x10000020 | ASM: offset interno / instrução intermediária
+      -> READ [STACK]: Addr 0x1000001c | Size 4 | Val 0x7c80997d
 
-[008] EIP: 0x7c80997d -> 0x7c80997e | ESP: 0x1000001c -> 0x10000020 | ASM: pop eax; ret
-      -> READ [STACK]: Addr 0x1000001c | Size 4 | Val 0xfffffdff
+[008] EIP: 0x7c80997d -> 0x7c80997e | ESP: 0x10000020 -> 0x10000024 | ASM: pop eax; ret
+      -> READ [STACK]: Addr 0x10000020 | Size 4 | Val 0xfffffdff
 
-[009] EIP: 0x7c80997e -> 0x7e39493b | ESP: 0x10000020 -> 0x10000024 | ASM: offset interno / instrução intermediária
-      -> READ [STACK]: Addr 0x10000020 | Size 4 | Val 0x7e39493b
+[009] EIP: 0x7c80997e -> 0x7e39493b | ESP: 0x10000024 -> 0x10000028 | ASM: offset interno / instrução intermediária
+      -> READ [STACK]: Addr 0x10000024 | Size 4 | Val 0x7e39493b
 
-[010] EIP: 0x7e39493b -> 0x7e39493d | ESP: 0x10000024 -> 0x10000024 | ASM: neg eax; ret
+[010] EIP: 0x7e39493b -> 0x7e39493d | ESP: 0x10000028 -> 0x10000028 | ASM: neg eax; ret
 
-[011] EIP: 0x7e39493d -> 0x7c9059c8 | ESP: 0x10000024 -> 0x10000028 | ASM: offset interno / instrução intermediária
-      -> READ [STACK]: Addr 0x10000024 | Size 4 | Val 0x7c9059c8
+[011] EIP: 0x7e39493d -> 0x7c9059c8 | ESP: 0x10000028 -> 0x1000002c | ASM: offset interno / instrução intermediária
+      -> READ [STACK]: Addr 0x10000028 | Size 4 | Val 0x7c9059c8
 
-[012] EIP: 0x7c9059c8 -> 0x7c9059c9 | ESP: 0x10000028 -> 0x10000028 | ASM: xchg ebx, eax; ret
+[012] EIP: 0x7c9059c8 -> 0x7c9059c9 | ESP: 0x1000002c -> 0x1000002c | ASM: xchg ebx, eax; ret
 
-[013] EIP: 0x7c9059c9 -> 0x7c80997d | ESP: 0x10000028 -> 0x1000002c | ASM: offset interno / instrução intermediária
-      -> READ [STACK]: Addr 0x10000028 | Size 4 | Val 0x7c80997d
+[013] EIP: 0x7c9059c9 -> 0x7c80997d | ESP: 0x1000002c -> 0x10000030 | ASM: offset interno / instrução intermediária
+      -> READ [STACK]: Addr 0x1000002c | Size 4 | Val 0x7c80997d
 
-[014] EIP: 0x7c80997d -> 0x7c80997e | ESP: 0x1000002c -> 0x10000030 | ASM: pop eax; ret
-      -> READ [STACK]: Addr 0x1000002c | Size 4 | Val 0xffffffc0
+[014] EIP: 0x7c80997d -> 0x7c80997e | ESP: 0x10000030 -> 0x10000034 | ASM: pop eax; ret
+      -> READ [STACK]: Addr 0x10000030 | Size 4 | Val 0xffffffc0
 
-[015] EIP: 0x7c80997e -> 0x7e39493b | ESP: 0x10000030 -> 0x10000034 | ASM: offset interno / instrução intermediária
-      -> READ [STACK]: Addr 0x10000030 | Size 4 | Val 0x7e39493b
+[015] EIP: 0x7c80997e -> 0x7e39493b | ESP: 0x10000034 -> 0x10000038 | ASM: offset interno / instrução intermediária
+      -> READ [STACK]: Addr 0x10000034 | Size 4 | Val 0x7e39493b
 
-[016] EIP: 0x7e39493b -> 0x7e39493d | ESP: 0x10000034 -> 0x10000034 | ASM: neg eax; ret
+[016] EIP: 0x7e39493b -> 0x7e39493d | ESP: 0x10000038 -> 0x10000038 | ASM: neg eax; ret
 
-[017] EIP: 0x7e39493d -> 0x7c8409d4 | ESP: 0x10000034 -> 0x10000038 | ASM: offset interno / instrução intermediária
-      -> READ [STACK]: Addr 0x10000034 | Size 4 | Val 0x7c8409d4
+[017] EIP: 0x7e39493d -> 0x7c8409d4 | ESP: 0x10000038 -> 0x1000003c | ASM: offset interno / instrução intermediária
+      -> READ [STACK]: Addr 0x10000038 | Size 4 | Val 0x7c8409d4
 
-[018] EIP: 0x7c8409d4 -> 0x7c8409d5 | ESP: 0x10000038 -> 0x10000038 | ASM: xchg edx, eax; ret
+[018] EIP: 0x7c8409d4 -> 0x7c8409d5 | ESP: 0x1000003c -> 0x1000003c | ASM: xchg edx, eax; ret
 
-[019] EIP: 0x7c8409d5 -> 0x77bff519 | ESP: 0x10000038 -> 0x1000003c | ASM: offset interno / instrução intermediária
-      -> READ [STACK]: Addr 0x10000038 | Size 4 | Val 0x77bff519
+[019] EIP: 0x7c8409d5 -> 0x77bff519 | ESP: 0x1000003c -> 0x10000040 | ASM: offset interno / instrução intermediária
+      -> READ [STACK]: Addr 0x1000003c | Size 4 | Val 0x77bff519
 
-[020] EIP: 0x77bff519 -> 0x77bff51a | ESP: 0x1000003c -> 0x10000040 | ASM: pop ecx; ret
-      -> READ [STACK]: Addr 0x1000003c | Size 4 | Val 0x0124841e
+[020] EIP: 0x77bff519 -> 0x77bff51a | ESP: 0x10000040 -> 0x10000044 | ASM: pop ecx; ret
+      -> READ [STACK]: Addr 0x10000040 | Size 4 | Val 0x0124841e
 
-[021] EIP: 0x77bff51a -> 0x77c03b47 | ESP: 0x10000040 -> 0x10000044 | ASM: offset interno / instrução intermediária
-      -> READ [STACK]: Addr 0x10000040 | Size 4 | Val 0x77c03b47
+[021] EIP: 0x77bff51a -> 0x77c03b47 | ESP: 0x10000044 -> 0x10000048 | ASM: offset interno / instrução intermediária
+      -> READ [STACK]: Addr 0x10000044 | Size 4 | Val 0x77c03b47
 
-[022] EIP: 0x77c03b47 -> 0x77c03b48 | ESP: 0x10000044 -> 0x10000048 | ASM: pop edi; ret
-      -> READ [STACK]: Addr 0x10000044 | Size 4 | Val 0x771b53c4
+[022] EIP: 0x77c03b47 -> 0x77c03b48 | ESP: 0x10000048 -> 0x1000004c | ASM: pop edi; ret
+      -> READ [STACK]: Addr 0x10000048 | Size 4 | Val 0x771b53c4
 
-[023] EIP: 0x77c03b48 -> 0x7c80165e | ESP: 0x10000048 -> 0x1000004c | ASM: offset interno / instrução intermediária
-      -> READ [STACK]: Addr 0x10000048 | Size 4 | Val 0x7c80165e
+[023] EIP: 0x77c03b48 -> 0x7c80165e | ESP: 0x1000004c -> 0x10000050 | ASM: offset interno / instrução intermediária
+      -> READ [STACK]: Addr 0x1000004c | Size 4 | Val 0x7c80165e
 
-[024] EIP: 0x7c80165e -> 0x7c80997d | ESP: 0x1000004c -> 0x10000050 | ASM: ret
-      -> READ [STACK]: Addr 0x1000004c | Size 4 | Val 0x7c80997d
+[024] EIP: 0x7c80165e -> 0x7c80997d | ESP: 0x10000050 -> 0x10000054 | ASM: ret
+      -> READ [STACK]: Addr 0x10000050 | Size 4 | Val 0x7c80997d
 
-[025] EIP: 0x7c80997d -> 0x7c80997e | ESP: 0x10000050 -> 0x10000054 | ASM: pop eax; ret
-      -> READ [STACK]: Addr 0x10000050 | Size 4 | Val 0x90909090
+[025] EIP: 0x7c80997d -> 0x7c80997e | ESP: 0x10000054 -> 0x10000058 | ASM: pop eax; ret
+      -> READ [STACK]: Addr 0x10000054 | Size 4 | Val 0x90909090
 
-[026] EIP: 0x7c80997e -> 0x77c3665f | ESP: 0x10000054 -> 0x10000058 | ASM: offset interno / instrução intermediária
-      -> READ [STACK]: Addr 0x10000054 | Size 4 | Val 0x77c3665f
+[026] EIP: 0x7c80997e -> 0x77c3665f | ESP: 0x10000058 -> 0x1000005c | ASM: offset interno / instrução intermediária
+      -> READ [STACK]: Addr 0x10000058 | Size 4 | Val 0x77c3665f
 
-[027] EIP: 0x77c3665f -> 0x77c36660 | ESP: 0x10000058 -> 0x10000038 | ASM: pushal; ret
-      -> WRITE [STACK]: Addr 0x10000038 | Size 4 | Val 0x771b53c4
-      -> WRITE [STACK]: Addr 0x1000003c | Size 4 | Val 0x7c801ad4
-      -> WRITE [STACK]: Addr 0x10000040 | Size 4 | Val 0x77eac62b
-      -> WRITE [STACK]: Addr 0x10000044 | Size 4 | Val 0x10000058
-      -> WRITE [STACK]: Addr 0x10000048 | Size 4 | Val 0x00000201
-      -> WRITE [STACK]: Addr 0x1000004c | Size 4 | Val 0x00000040
-      -> WRITE [STACK]: Addr 0x10000050 | Size 4 | Val 0x0124841e
-      -> WRITE [STACK]: Addr 0x10000054 | Size 4 | Val 0x90909090
+[027] EIP: 0x77c3665f -> 0x77c36660 | ESP: 0x1000005c -> 0x1000003c | ASM: pushal; ret
+      -> WRITE [STACK]: Addr 0x1000003c | Size 4 | Val 0x771b53c4
+      -> WRITE [STACK]: Addr 0x10000040 | Size 4 | Val 0x7c801ad4
+      -> WRITE [STACK]: Addr 0x10000044 | Size 4 | Val 0x77eac62b
+      -> WRITE [STACK]: Addr 0x10000048 | Size 4 | Val 0x1000005c
+      -> WRITE [STACK]: Addr 0x1000004c | Size 4 | Val 0x00000201
+      -> WRITE [STACK]: Addr 0x10000050 | Size 4 | Val 0x00000040
+      -> WRITE [STACK]: Addr 0x10000054 | Size 4 | Val 0x0124841e
+      -> WRITE [STACK]: Addr 0x10000058 | Size 4 | Val 0x90909090
 
-[028] EIP: 0x77c36660 -> 0x77c36660 | ESP: 0x10000038 -> 0x1000003c | ASM: offset interno / instrução intermediária
-      -> READ [STACK]: Addr 0x10000038 | Size 4 | Val 0x771b53c4
+[028] EIP: 0x77c36660 -> 0x77c36660 | ESP: 0x1000003c -> 0x10000040 | ASM: offset interno / instrução intermediária
+      -> READ [STACK]: Addr 0x1000003c | Size 4 | Val 0x771b53c4
 
 === REPRESENTAÇÃO COMPACTA PRODUZIDA PELO LLM ===
 
@@ -137,4 +138,4 @@ Seleções:
 [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
 Layout compacto:
-[["G", 1, 0], ["D", "0x5d511358"], ["G", 2, 0], ["G", 3, 0], ["G", 4, 0], ["D", "0x77eac62b"], ["G", 5, 0], ["D", "0xfffffdff"], ["G", 6, 0], ["G", 7, 0], ["G", 8, 0], ["D", "0xffffffc0"], ["G", 9, 0], ["G", 10, 0], ["G", 11, 0], ["D", "0x0124841e"], ["G", 12, 0], ["D", "0x771b53c4"], ["G", 13, 0], ["G", 14, 0], ["D", "0x90909090"], ["G", 15, 0]]
+[["G", 1, 0], ["P", "0x90909090"], ["D", "0x5d511358"], ["G", 2, 0], ["G", 3, 0], ["G", 4, 0], ["D", "0x77eac62b"], ["G", 5, 0], ["D", "0xfffffdff"], ["G", 6, 0], ["G", 7, 0], ["G", 8, 0], ["D", "0xffffffc0"], ["G", 9, 0], ["G", 10, 0], ["G", 11, 0], ["D", "0x0124841e"], ["G", 12, 0], ["D", "0x771b53c4"], ["G", 13, 0], ["G", 14, 0], ["D", "0x90909090"], ["G", 15, 0]]

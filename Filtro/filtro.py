@@ -59,18 +59,15 @@ ARQUIVO_CADEIA_ALVO = Path(
 )
 
 ARQUIVO_CATALOGO = Path(
-    r"C:\Users\Lara\OneDrive\CEFET\TCC\Exercicios\gadgets"
-    r"\catalogo_semantico.jsonl"
+    r"catalogo_semantico.jsonl"
 )
 
 ARQUIVO_CANDIDATOS_GLOBAL = Path(
-    r"C:\Users\Lara\OneDrive\CEFET\TCC\Exercicios\gadgets"
-    r"\candidatos_llm.jsonl"
+    r"candidatos_llm.jsonl"
 )
 
 DIRETORIO_CANDIDATOS_POR_ETAPA = Path(
-    r"C:\Users\Lara\OneDrive\CEFET\TCC\Exercicios\gadgets"
-    r"\candidatos_por_etapa"
+    r"candidatos_por_etapa"
 )
 
 
@@ -2685,7 +2682,7 @@ def carregar_jsonl(
 
 
 # =============================================================================
-# PARSER DA CADEIA
+# PARSER DA CADEIA (ADAPTADO)
 # =============================================================================
 
 def parsear_cadeia(
@@ -2784,7 +2781,7 @@ def parsear_cadeia(
         if modo == "stack":
 
             match = re.fullmatch(
-                r"([A-Za-z0-9]+)"
+                r"([A-Za-z0-9_]+)"
                 r"\s*<-\s*"
                 r"(0x[0-9A-Fa-f]+|\d+)",
                 texto,
@@ -2792,23 +2789,19 @@ def parsear_cadeia(
 
             if match:
 
-                reg = (
-                    match.group(1)
-                    .upper()
-                )
+                chave_ou_reg = match.group(1).upper()
+                valor = int(match.group(2), 0) & 0xFFFFFFFF
 
-                valor = int(
-                    match.group(2),
-                    0,
-                )
-
-                atual[
-                    "stack_data"
-                ][reg] = (
-                    valor
-                    &
-                    0xFFFFFFFF
-                )
+                # Se for um registrador geral válido, armazena normalmente.
+                # Se for um marcador de preenchimento (ex: PADDING), ignoramos no dicionário 
+                # de registradores funcionais para não quebrar a análise simbólica do alvo,
+                # mas evitamos que o script lance exceções por chaves inesperadas.
+                if chave_ou_reg in REGISTRADORES_GERAIS:
+                    atual["stack_data"][chave_ou_reg] = valor
+                else:
+                    # Se houver outro rótulo customizado, você pode registrá-lo de forma segura 
+                    # ou tratá-lo sem interferir nos registradores reais.
+                    pass
 
             continue
 

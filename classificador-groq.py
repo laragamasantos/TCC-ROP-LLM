@@ -86,7 +86,7 @@ class GadgetInfo:
 class TargetStep:
     index: int
     gadget: str
-    stack_data: Dict[str, int]
+    stack_data: List[Tuple[str, int]]
     postconditions: Dict[str, Any]
     requirements: Dict[str, Dict[str, Any]]
 
@@ -264,7 +264,7 @@ def extrair_target_steps(path: Path) -> List[TargetStep]:
             raise ValueError(f"Passo {index}: GADGET não encontrado.")
         gadget = normalizar_asm(gadget_match.group(1))
 
-        stack_data = {}
+        stack_data = []
         stack_match = re.search(
             r"STACK DATA:\s*\n(.*?)(?=\nPOSTCONDITION:|\Z)",
             block,
@@ -274,8 +274,9 @@ def extrair_target_steps(path: Path) -> List[TargetStep]:
             for line in stack_match.group(1).splitlines():
                 data_match = re.match(r"\s*([A-Za-z0-9_]+)\s*<-\s*(0x[0-9A-Fa-f]+|\d+)\s*$", line)
                 if data_match:
-                    reg = data_match.group(1).upper()
-                    stack_data[reg] = parse_uint32(data_match.group(2))
+                    chave = data_match.group(1).upper()
+                    valor = parse_uint32(data_match.group(2))
+                    stack_data.append((chave, valor))
 
         postconditions = {}
         post_match = re.search(
@@ -297,8 +298,8 @@ def extrair_target_steps(path: Path) -> List[TargetStep]:
                     postconditions[key] = line
 
         requirements = {}
-        for reg, value in stack_data.items():
-            requirements[reg] = {
+        for chave, value in stack_data:
+            requirements[chave] = {
                 "expression": "STACK[0]",
                 "origin": "STACK",
                 "concrete_value": hex32(value),
@@ -580,6 +581,7 @@ def executar_fase1(
             print("  Nenhum candidato.")
             continue
 
+        stack_data_dict = {k: hex32(v) for k, v in step.stack_data}
         user_prompt = f"""
 BLOCO ALVO — PASSO {step.index}
 
@@ -587,7 +589,7 @@ GADGET:
 {step.gadget}
 
 STACK DATA:
-{json.dumps(step.stack_data, indent=2, ensure_ascii=False)}
+{json.dumps(stack_data_dict, indent=2, ensure_ascii=False)}
 
 POSTCONDITIONS:
 {json.dumps(step.postconditions, indent=2, ensure_ascii=False)}
@@ -623,18 +625,12 @@ Retorne somente JSON.
 
 
 # ============================================================
-# REPRESENTAÇÃO COMPACTA — NOVA
+# REPRESENTAÇÃO COMPACTA
 # ============================================================
 
 def gerar_assinatura_semantica(info: GadgetInfo) -> str:
-    """
-    Constrói a representação compacta baseada ESTRITAMENTE no JSON (Fase 1),
-    sem fazer parsing de string assembly. Isso garante fidelidade semântica 
-    e economia extrema de tokens.
-    """
     parts = []
     
-    # 1. Mapeamento de fluxo de dados (Value Flow)
     flow = info.semantic.get("value_flow_structured", {})
     for reg, expr in flow.items():
         if isinstance(expr, list) and len(expr) == 2 and expr[0] == "STACK":
@@ -642,7 +638,6 @@ def gerar_assinatura_semantica(info: GadgetInfo) -> str:
         elif isinstance(expr, str):
             parts.append(f"{reg}<-{expr}")
             
-    # 2. Flags para comportamentos complexos / side-effects
     if info.semantic.get("memory_write", False):
         parts.append("MEM_W")
     if info.semantic.get("xchg_count", 0) > 0:
@@ -652,7 +647,6 @@ def gerar_assinatura_semantica(info: GadgetInfo) -> str:
     if info.semantic.get("unknown_instructions", []):
         parts.append("UNK_INS")
 
-    # 3. Controle de Fluxo (Terminator)
     terminator = info.control_flow.get("terminator", "UNKNOWN")
     ret_imm = info.control_flow.get("ret_immediate", 0)
     
@@ -667,7 +661,6 @@ def gerar_assinatura_semantica(info: GadgetInfo) -> str:
     else:
         parts.append(terminator)
         
-    # 4. Stack Delta (tamanho total do frame do gadget)
     delta = info.semantic.get("stack_delta", 0)
     parts.append(f"Δ{delta}")
     
@@ -680,8 +673,8 @@ def gerar_assinatura_semantica(info: GadgetInfo) -> str:
 
 def extrair_requisitos_concretos(step: TargetStep) -> Dict[str, int]:
     requisitos = {}
-    for reg, value in step.stack_data.items():
-        requisitos[reg.upper()] = value
+    for chave, value in step.stack_data:
+        requisitos[chave.upper()] = value
 
     for reg, req in step.requirements.items():
         reg = reg.upper()
@@ -936,7 +929,7 @@ def validar_integridade_sequencias(
 
 
 # ============================================================
-# VALIDAÇÃO MECÂNICA SEMÂNTICA DOS D CONCRETOS (NOVA)
+# VALIDAÇÃO MECÂNICA SEMÂNTICA DOS D CONCRETOS
 # ============================================================
 
 def encontrar_item_por_slot(layout: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
@@ -950,13 +943,17 @@ def validar_fluxo_semantico_dados_concretos(
     layout: List[Dict[str, Any]],
     gadget_by_id: Dict[str, GadgetInfo],
 ) -> List[str]:
-    """
-    Usa o JSON semântico ('value_flow_structured') para impor que
-    os requisitos do passo foram alocados nos slots físicos corretos.
-    Rejeita a resposta da LLM se os 'D' fornecidos descumprirem as restrições físicas.
-    """
     errors = []
     by_slot = encontrar_item_por_slot(layout)
+
+    # Identifica o offset inicial gerado por PADDING antes do 1º gadget rodar
+    offset_inicial_padding = 0
+    if layout and layout[0]["type"] == "GADGET_ADDR":
+        for item in layout[1:]:
+            if item["type"] == "PADDING_DUMMY":
+                offset_inicial_padding += 1
+            else:
+                break
 
     for step, option_index in zip(steps, selections):
         options = cache_blocos.get(step.index, [])
@@ -981,32 +978,36 @@ def validar_fluxo_semantico_dados_concretos(
 
             flow = info.semantic.get("value_flow_structured", {})
 
-            for req_reg, req_val in step.stack_data.items():
+            for req_reg, req_val in step.stack_data:
                 if req_reg in flow:
                     expr = flow[req_reg]
                     if isinstance(expr, list) and len(expr) == 2 and expr[0] == "STACK":
                         slot_offset = expr[1]
-                        # slot do gadget + 1 + offset lógico apontado na semântica
-                        data_slot = gadget_item["slot"] + 1 + slot_offset
+                        
+                        # Calcula o slot físico: Slot do gadget + 1 + offset lógico
+                        # Adiciona o offset_inicial_padding APENAS se for o primeiro gadget da cadeia sofrendo o RETN 4
+                        compensacao = offset_inicial_padding if gadget_item["slot"] == 0 else 0
+                        data_slot = gadget_item["slot"] + 1 + slot_offset + compensacao
+                        
                         data_item = by_slot.get(data_slot)
 
                         if data_item is None:
                             errors.append(
                                 f"Passo {step.index}: {info.gadget_id} exige {req_reg} "
-                                f"do Slot {data_slot} (S[{slot_offset}]), mas o layout é muito curto."
+                                f"do Slot físico {data_slot}, mas o layout é muito curto."
                             )
                             continue
 
                         if data_item["type"] == "PADDING_DUMMY":
                             errors.append(
-                                f"Passo {step.index}: {info.gadget_id} aloca {req_reg} de S[{slot_offset}], "
-                                f"que exige valor {hex32(req_val)}. O slot {data_slot} não pode ser PADDING (P)."
+                                f"Passo {step.index}: {info.gadget_id} aloca {req_reg} "
+                                f"no slot físico {data_slot}. Ele não pode ser PADDING (P)."
                             )
                             continue
 
                         if data_item["type"] != "STACK_DATA":
                             errors.append(
-                                f"Passo {step.index}: {info.gadget_id} exige STACK_DATA em S[{slot_offset}], "
+                                f"Passo {step.index}: {info.gadget_id} exige STACK_DATA "
                                 f"mas há um {data_item['type']} no slot físico {data_slot}."
                             )
                             continue
@@ -1014,8 +1015,8 @@ def validar_fluxo_semantico_dados_concretos(
                         actual_val = parse_uint32(data_item["valor_hex"])
                         if actual_val != req_val:
                             errors.append(
-                                f"Passo {step.index}: A semântica de {info.gadget_id} extrai {req_reg} "
-                                f"de S[{slot_offset}]. O requisito é {hex32(req_val)}, mas a LLM alocou "
+                                f"Passo {step.index}: A semântica de {info.gadget_id} extrai {req_reg}. "
+                                f"O requisito é {hex32(req_val)}, mas a LLM alocou "
                                 f"{hex32(actual_val)} no slot físico correspondente ({data_slot})."
                             )
 
@@ -1026,10 +1027,6 @@ def validar_d_sem_justificativa(
     layout: List[Dict[str, Any]],
     gadget_by_id: Dict[str, GadgetInfo],
 ) -> List[str]:
-    """
-    Substitui a análise regex de ASM. Utiliza a informação de `stack_delta`
-    da Fase 1 para descobrir se um D está fora do alcance lógico do gadget anterior.
-    """
     errors = []
     by_slot = encontrar_item_por_slot(layout)
     ultimo_gadget_slot = -1
@@ -1046,9 +1043,6 @@ def validar_d_sem_justificativa(
         if item["type"] == "STACK_DATA" and ultimo_gadget_info:
             delta_bytes = ultimo_gadget_info.semantic.get("stack_delta", 0)
             delta_slots = delta_bytes // 4
-            
-            # Se a LLM aloca um dado físico alem do alcance do frame consumido pelo gadget,
-            # ele fica solto e é uma anomalia (ou deveria ser Padding se fosse lixo da pilha)
             limite_consumo = ultimo_gadget_slot + 1 + delta_slots
             
             if slot >= limite_consumo:
@@ -1261,7 +1255,17 @@ def emular_layout(
     mu.mem_write(env.stack_base, bytes(raw_stack))
 
     primeiro_gadget = parse_uint32(layout[0]["valor_hex"])
-    mu.reg_write(UC_X86_REG_ESP, (env.stack_base + 4) & 0xFFFFFFFF)
+    
+    # Calcula o deslocamento inicial do ESP simulando o epílogo da vulnerabilidade (ex: RETN 4)
+    # Se houver itens declarados como "P" (PADDING) logo após o primeiro gadget, o ESP os pula.
+    esp_offset = 4
+    for item in layout[1:]:
+        if item["type"] == "PADDING_DUMMY":
+            esp_offset += 4
+        else:
+            break
+            
+    mu.reg_write(UC_X86_REG_ESP, (env.stack_base + esp_offset) & 0xFFFFFFFF)
 
     instruction_counter = {"value": 0}
 
@@ -1335,7 +1339,8 @@ def emular_layout(
     try:
         mu.emu_start(primeiro_gadget, SENTINEL_ADDRESS, count=MAX_INSTRUCOES_EMULACAO)
     except UcError as exc:
-        errors.append(f"Exceção nativa: {exc}")
+        if reason != TerminationReason.SUCCESS_SENTINEL:
+            errors.append(f"Exceção nativa: {exc}")
 
     if current_instruction is not None:
         current_instruction.esp_after = mu.reg_read(UC_X86_REG_ESP) & 0xFFFFFFFF
@@ -1460,7 +1465,7 @@ A representação semântica mostra:
 REGRAS CRÍTICAS DE LAYOUT ROP:
 1. O endereço do próximo gadget ("G") DEVE ser colocado exatamente no slot onde a instrução RET do gadget atual vai ler.
 2. Na prática, isso significa que o próximo "G" entra IMEDIATAMENTE após os "D" consumidos pelo gadget atual.
-3. NUNCA insira um "P" (Padding) aleatório entre o "D" e o próximo "G". Se você colocar um "P" (ex: 0x00000000) onde o RET espera o próximo endereço, a CPU executará 0x0 e a cadeia falhará (Segmentation Fault).
+3. NUNCA insira um "P" (Padding) aleatório entre o "D" e o próximo "G" quando o RET precisar de um endereço de instrução.
 4. Preserve a ordem lógica e cumpra todos os requisitos de REQ.
 
 Retorne somente JSON. Formato:
@@ -1480,27 +1485,37 @@ CONTEXTO COMPACTO:
 
 {contexto_compacto}
 
-REGRAS DE CONSTRUÇÃO DO LAYOUT:
+REGRAS CRÍTICAS DE CONSTRUÇÃO DO LAYOUT FÍSICO (x86 ROP):
 
-Exemplo de lógica:
+1. **Alinhamento de Gadgets (G) e Dados da Pilha (D/P):**
+   - Um gadget `POP REG ; RET` consome exatamente UM valor "D" da pilha.
+   - NUNCA coloque um dado bruto ("D") onde o `RET` espera encontrar o endereço do próximo gadget ("G").
+   
+2. **Como lidar com PADDING inicial (Compensação de RETN 4):**
+   - Se o Passo 1 contiver um `PADDING` nos requisitos (ex: REQ:PADDING=0x90909090;ECX=0x5d511358), isso significa que a vulnerabilidade inicial exige um preenchimento ANTES do primeiro dado útil.
+   - Você deve usar o tipo "P" para o padding, colocando-o imediatamente após o primeiro "G".
+   - Os dados úteis ("D") devem vir logo em seguida.
+
+Exemplo de Layout CORRETO com Compensação Inicial:
 STEP 1
-REQ:ECX=0x5d511358
+REQ:PADDING=0x90909090;ECX=0x5d511358
 OPT0:0:G0004914[ECX<-S[0];RET:0;Δ8]
 
-Layout CORRETO:
-["G", 1, 0]           <-- Endereço do gadget
-["D", "0x5d511358"]   <-- S[0] consumido pelo POP ECX
-["G", 2, 0]           <-- O próximo G entra EXATAMENTE aqui, lido pelo RET.
+["G", 1, 0],          <-- Endereço do 1º gadget
+["P", "0x90909090"],  <-- Preenchimento para absorver o RETN 4 inicial
+["D", "0x5d511358"],  <-- Valor real que o POP ECX vai consumir
+["G", 2, 0]           <-- Próximo gadget na posição exata para o RET
 
-Layout ERRADO (NÃO FAÇA ISSO):
-["G", 1, 0]
-["D", "0x5d511358"]
-["P", "0x00000000"]   <-- ERRO FATAL: O RET vai ler isso e a CPU vai travar!
-["G", 2, 0]
-
-- Use "P" APENAS se o gadget possuir um RET N (ex: RET:4) ou ADD_ESP exigindo que o hardware pule slots reais. Para um RET normal (RET:0), empilhe o próximo G imediatamente.
-- Não reutilize valores de um STEP em outro.
-- Não explique a resposta. Retorne somente o JSON.
+- Não explique a resposta. Retorne SOMENTE o JSON. Formato esperado:
+{{
+  "s": [0, 0, ...],
+  "l": [
+    ["G", 1, 0],
+    ["P", "0x..."],
+    ["D", "0x..."],
+    ["G", 2, 0]
+  ]
+}}
 """
 
 
@@ -1556,9 +1571,6 @@ def executar_fase2(
         print("\n=== RESPOSTA BRUTA DA FASE 2 ===")
         print(json.dumps(raw, indent=2, ensure_ascii=False))
 
-        # ----------------------------------------------------
-        # NORMALIZAÇÃO
-        # ----------------------------------------------------
         try:
             (
                 selections,
@@ -1574,34 +1586,21 @@ def executar_fase2(
 
         errors = list(normalize_errors)
 
-        # ----------------------------------------------------
-        # VALIDAÇÃO 1: Integridade das sequências
-        # ----------------------------------------------------
         if not errors:
             errors.extend(
                 validar_integridade_sequencias(steps, selections, cache_blocos, layout)
             )
 
-        # ----------------------------------------------------
-        # VALIDAÇÃO 2: Semântica rígida via JSON
-        # (Substitui análise Regex de POP)
-        # ----------------------------------------------------
         if not errors:
             errors.extend(
                 validar_fluxo_semantico_dados_concretos(steps, selections, cache_blocos, layout, gadget_by_id)
             )
 
-        # ----------------------------------------------------
-        # VALIDAÇÃO 3: D solto/anômalo via 'stack_delta'
-        # ----------------------------------------------------
         if not errors:
             errors.extend(
                 validar_d_sem_justificativa(layout, gadget_by_id)
             )
 
-        # ----------------------------------------------------
-        # FALHA ANTES DO UNICORN
-        # ----------------------------------------------------
         if errors:
             erros_finais = errors
             ultima_layout = layout
@@ -1612,9 +1611,6 @@ def executar_fase2(
                 continue
             break
 
-        # ----------------------------------------------------
-        # UNICORN
-        # ----------------------------------------------------
         (
             emu_state,
             final_state,
@@ -1626,9 +1622,6 @@ def executar_fase2(
         ultima_layout = layout
         ultimo_estado = final_state
 
-        # ----------------------------------------------------
-        # AUDITORIA
-        # ----------------------------------------------------
         audit, audit_errors = auditar_consumo_stack(layout, emu_state)
         ultima_audit = audit
 
@@ -1775,7 +1768,7 @@ def main() -> None:
     print(f"[*] Passos da cadeia alvo: {len(steps)}")
     print("\n[*] STACK_DATA por passo:")
     for step in steps:
-        values = {reg: hex32(value) for reg, value in step.stack_data.items()}
+        values = {k: hex32(v) for k, v in step.stack_data}
         print(f"  Passo {step.index}: {json.dumps(values, ensure_ascii=False)}")
 
     print("\n--- FASE 1: BUSCA DE EQUIVALÊNCIA SEMÂNTICA ---")
