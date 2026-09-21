@@ -46,9 +46,9 @@ from unicorn.x86_const import (
 MODELO_FASE1 = "openai/gpt-oss-120b"
 MODELO_FASE2 = "qwen/qwen3.8-27b"
 
-CAMINHO_TODOS_BLOCOS = Path("candidatos_llm.jsonl")
-CAMINHO_CADEIA_ALVO = Path("cadeia_alvo.txt")
-CAMINHO_AMBIENTE = Path("ambiente_emulacao.json")
+CAMINHO_TODOS_BLOCOS = Path("candidatos_llm_virtualprotect.jsonl")
+CAMINHO_CADEIA_ALVO = Path("cadeia_alvo_virtualprotect.txt")
+CAMINHO_AMBIENTE = Path("ambiente_emulacao_virtualprotect.json")
 
 ARQUIVO_SAIDA = "resultado_layout_completo.txt"
 
@@ -576,6 +576,24 @@ def executar_fase1(
         candidatos = candidates_by_step.get(step.index, [])
         print(f"\nPasso [{pos}/{len(steps)}]: {step.gadget}")
 
+        # === CORREÇÃO: DETECÇÃO DE ENDEREÇOS DIRETOS / APIS ===
+        if candidatos and any(c.startswith("DIRECT_") for c in candidatos):
+            parts = candidatos[0].split(" | ")
+            gadget_id = parts[0].strip()
+            addr_hex = parts[1].strip() if len(parts) > 1 else "0x00000000"
+
+            cache_blocos[step.index] = [{
+                "sequencia_gadgets": [{
+                    "id": gadget_id,
+                    "address": addr_hex,
+                    "asm": step.gadget,
+                }],
+                "explicacao": "Endereço estático / API direta"
+            }]
+            print(f"Passo [{pos}/{len(steps)}]: Endereço direto detectado. Ignorando LLM.")
+            continue
+        # ====================================================
+
         if not candidatos:
             cache_blocos[step.index] = []
             print("  Nenhum candidato.")
@@ -765,16 +783,32 @@ def validar_selecoes_compactas(
     cache_blocos: Dict[int, List[Dict[str, Any]]],
 ) -> Dict[int, List[Dict[str, Any]]]:
 
-    if len(selections) != len(steps):
-        raise ValueError(f"'s' possui {len(selections)} elementos, mas existem {len(steps)} passos.")
-
     selected_options = {}
-    for step, option_index in zip(steps, selections):
+    
+    # Mapeia apenas os passos que possuem opções válidas
+    passos_com_opcoes = [step for step in steps if cache_blocos.get(step.index)]
+    
+    # Se a LLM enviou seleções baseadas no total de passos, precisamos alinhar:
+    for idx, step in enumerate(steps):
         options = cache_blocos.get(step.index, [])
+        
+        # Se o passo não tem opções (OPT:-), ele não exige seleção ativa
         if not options:
-            raise ValueError(f"Passo {step.index}: não há opções válidas.")
-        if option_index < 0 or option_index >= len(options):
-            raise ValueError(f"Passo {step.index}: opção {option_index} inexistente.")
+            selected_options[step.index] = []
+            continue
+            
+        # Caso contrário, pega o índice correspondente no array da LLM
+        if idx >= len(selections):
+            raise ValueError(f"Passo {step.index}: seleção ausente na resposta da LLM.")
+            
+        option_index = selections[idx]
+        
+        if option_index < 0:
+            # Se o passo tem opções mas a LLM mandou negativo, tratamos como erro ou ignoramos se for opcional
+            raise ValueError(f"Passo {step.index}: opção inválida (negativa) recebida da LLM.")
+            
+        if option_index >= len(options):
+            raise ValueError(f"Passo {step.index}: opção {option_index} inexistente (total: {len(options)}).")
 
         selected_options[step.index] = options[option_index]["sequencia_gadgets"]
 
@@ -822,7 +856,31 @@ def decodificar_layout_compacto(
                 errors.append(f"Slot {slot}: posição {position} inválida para o passo {step_index}.")
                 continue
 
-            gadget_id = seq[position]["id"]
+            gadget_info = seq[position]
+            gadget_id = gadget_info["id"]
+            asm_text = gadget_info.get("asm", "").strip()
+            asm_limpo = re.sub(r"^(PTR|API|DIRECT):\s*", "", asm_text, flags=re.IGNORECASE).strip()
+
+            # === INTERCEPÇÃO INTELIGENTE (FORÇAR STACK_DATA) ===
+            # Se a LLM marcou como "G", mas o item é um ponteiro estático puro (ex: PTR: 0x011d3960),
+            # nós o forçamos a virar STACK_DATA ("D") automaticamente para evitar o erro de fetch.
+            is_pure_pointer = gadget_id.startswith("DIRECT_") and asm_limpo.lower().startswith("0x") and not asm_text.lower().startswith("api:")
+
+            if is_pure_pointer:
+                addr_val = parse_uint32(gadget_info["address"])
+                layout.append({
+                    "slot": slot,
+                    "passo_origem": step_index,
+                    "posicao_origem": position,
+                    "type": "STACK_DATA",
+                    "gadget_id": gadget_id,
+                    "address": addr_val,
+                    "valor_hex": hex32(addr_val),
+                    "asm": None,
+                })
+                continue
+            # ===================================================================
+
             info = gadget_by_id.get(gadget_id)
 
             if info is None:
@@ -916,7 +974,18 @@ def validar_integridade_sequencias(
         if option_index < 0 or option_index >= len(options):
             continue
 
-        expected = [gadget["id"] for gadget in options[option_index]["sequencia_gadgets"]]
+        seq = options[option_index]["sequencia_gadgets"]
+        
+        # Limpa o prefixo (PTR:, API:, DIRECT:) antes de verificar se é um ponteiro de dados puro
+        is_pure_pointer_step = all(
+            g["id"].startswith("DIRECT_") and 
+            re.sub(r"^(PTR|API|DIRECT):\s*", "", g["asm"], flags=re.IGNORECASE).strip().lower().startswith("0x")
+            for g in seq
+        )
+        if is_pure_pointer_step:
+            continue
+
+        expected = [gadget["id"] for gadget in seq]
         actual = [
             item["gadget_id"] for item in layout
             if item["type"] == "GADGET_ADDR" and item["passo_origem"] == step.index
@@ -926,7 +995,6 @@ def validar_integridade_sequencias(
             errors.append(f"Passo {step.index}: gadgets no layout {actual} diferem da sequência selecionada {expected}.")
 
     return errors
-
 
 # ============================================================
 # VALIDAÇÃO MECÂNICA SEMÂNTICA DOS D CONCRETOS
@@ -1188,6 +1256,19 @@ def emular_layout(
     gadget_map = {}
 
     for info in gadget_by_id.values():
+        
+        # === CORREÇÃO: TRATAMENTO DE ENDEREÇOS DIRETOS NA EMULAÇÃO ===
+        if info.gadget_id.startswith("DIRECT_"):
+            compiled[info.address] = b"\xc3" # Stub RET de segurança
+            gadget_map[info.address] = info
+            
+            # Mapeia a página do endereço da API no Unicorn para evitar falha de fetch
+            start_page = info.address & ~(PAGE_SIZE - 1)
+            mapear_pagina_se_necessario(mu, paginas_mapeadas, start_page, UC_PROT_READ | UC_PROT_EXEC)
+            mu.mem_write(info.address, b"\xc3")
+            continue
+        # ============================================================
+
         try:
             code = compilar_assembly(info.asm)
         except Exception as exc:

@@ -1,0 +1,14 @@
+{
+    "initial_registers": {
+        "EAX": "0x010ECBE8",
+        "EBX": "0x00000000",
+        "ECX": "0x010C0BF8",
+        "EDX": "0x00E90608",
+        "ESI": "0x010ECBE0",
+        "EDI": "0x01069008",
+        "EBP": "0x01058220"
+    },
+    "memory": {},
+    "stack_base": "0x10000000",
+    "stack_size": "0x00100000"
+}

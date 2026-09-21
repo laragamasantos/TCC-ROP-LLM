@@ -55,7 +55,7 @@ ARQUIVO_GADGETS_BRUTO = Path(
 )
 
 ARQUIVO_CADEIA_ALVO = Path(
-    r"cadeia-alvo.txt"
+    r"cadeia_alvo_virtualprotect.txt"
 )
 
 ARQUIVO_CATALOGO = Path(
@@ -63,7 +63,7 @@ ARQUIVO_CATALOGO = Path(
 )
 
 ARQUIVO_CANDIDATOS_GLOBAL = Path(
-    r"candidatos_llm.jsonl"
+    r"candidatos_llm_virtualprotect.jsonl"
 )
 
 DIRETORIO_CANDIDATOS_POR_ETAPA = Path(
@@ -432,6 +432,9 @@ def montar_gadget(
         )
 
     return bytes(codigo), offsets
+
+def hex32(value: int) -> str:
+    return f"0x{value & 0xFFFFFFFF:08x}"
 
 
 # =============================================================================
@@ -2682,7 +2685,7 @@ def carregar_jsonl(
 
 
 # =============================================================================
-# PARSER DA CADEIA (ADAPTADO)
+# PARSER DA CADEIA
 # =============================================================================
 
 def parsear_cadeia(
@@ -2769,19 +2772,23 @@ def parsear_cadeia(
             continue
 
         if modo == "gadget":
-
-            atual[
-                "gadget"
-            ] = normalizar_assembly(
-                texto
-            )
+            texto_limpo = normalizar_assembly(texto)
+            
+            # ABORDAGEM ROBUSTA: Só é endereço direto se tiver o prefixo explícito.
+            # Caso contrário, é tratado rigidamente como um gadget de assembly.
+            if texto_limpo.upper().startswith(("DIRECT:", "API:", "PTR:")):
+                atual["is_direct_address"] = True
+                atual["gadget"] = re.sub(r"^(DIRECT|API|PTR):\s*", "", texto_limpo, flags=re.IGNORECASE)
+            else:
+                atual["is_direct_address"] = False
+                atual["gadget"] = texto_limpo
 
             continue
 
         if modo == "stack":
 
             match = re.fullmatch(
-                r"([A-Za-z0-9_]+)"
+                r"([A-Za-z0-9]+)"
                 r"\s*<-\s*"
                 r"(0x[0-9A-Fa-f]+|\d+)",
                 texto,
@@ -2789,19 +2796,23 @@ def parsear_cadeia(
 
             if match:
 
-                chave_ou_reg = match.group(1).upper()
-                valor = int(match.group(2), 0) & 0xFFFFFFFF
+                reg = (
+                    match.group(1)
+                    .upper()
+                )
 
-                # Se for um registrador geral válido, armazena normalmente.
-                # Se for um marcador de preenchimento (ex: PADDING), ignoramos no dicionário 
-                # de registradores funcionais para não quebrar a análise simbólica do alvo,
-                # mas evitamos que o script lance exceções por chaves inesperadas.
-                if chave_ou_reg in REGISTRADORES_GERAIS:
-                    atual["stack_data"][chave_ou_reg] = valor
-                else:
-                    # Se houver outro rótulo customizado, você pode registrá-lo de forma segura 
-                    # ou tratá-lo sem interferir nos registradores reais.
-                    pass
+                valor = int(
+                    match.group(2),
+                    0,
+                )
+
+                atual[
+                    "stack_data"
+                ][reg] = (
+                    valor
+                    &
+                    0xFFFFFFFF
+                )
 
             continue
 
@@ -2852,9 +2863,19 @@ def parsear_cadeia(
 # REQUISITOS DO ALVO
 # =============================================================================
 
-def criar_requisitos_alvo(
-    etapa: Dict[str, Any],
-) -> Dict[str, Any]:
+def criar_requisitos_alvo(etapa: Dict[str, Any]) -> Dict[str, Any]:
+    if etapa.get("is_direct_address"):
+        return {
+            "is_direct_address": True,
+            "requirements": {},
+            "semantic": {},
+            "length": 0,
+            "body_length": 0,
+            "mnemonics": set(),
+            "transformations": set(),
+            "stack_data": etapa["stack_data"],
+            "postconditions": etapa["postconditions"],
+        }
 
     """
     Obtém o fluxo simbólico do gadget-alvo.
@@ -3858,18 +3879,48 @@ def selecionar_candidatos(
     ]
 
     print()
-    print(
-        "========== FILTRO =========="
-    )
-
-    print(
-        f"[*] Gadgets utilizáveis: "
-        f"{len(base)}"
-    )
+    print("========== FILTRO ==========")
+    print(f"[*] Gadgets utilizáveis: {len(base)}")
 
     resultado = []
 
     for alvo in alvos:
+        
+        # === TRATAMENTO PARA ENDEREÇOS DIRETOS / APIS ===
+        if alvo.get("is_direct_address"):
+            print(f"\nAlvo [{alvo['index']:02d}] (Endereço Direto/API): {alvo['gadget']}")
+            
+            # Resolve o endereço real: tenta pegar da postcondition EIP ou extrai do texto se for hex
+            eip_post = alvo.get("postconditions", {}).get("EIP")
+            if eip_post is not None:
+                addr_hex = hex32(eip_post)
+            else:
+                # Caso seja um ponteiro direto tipo 0x011d3960
+                addr_hex = alvo["gadget"] if alvo["gadget"].lower().startswith("0x") else "0x00000000"
+
+            candidato_direto = {
+                "id": f"DIRECT_{alvo['index']:02d}",
+                "address": addr_hex,
+                "asm": alvo["gadget"],
+                "instruction_count_total": 0,
+                "instruction_count_body": 0,
+                "instructions": [],
+                "semantic": {},
+                "control_flow": {},
+                "_filter": {
+                    "target_index": alvo["index"],
+                    "distance": 0.0,
+                    "details": {
+                        "reasons": ["Endereço de API / Ponteiro direto estático"],
+                        "warnings": [],
+                        "requirements": {}
+                    }
+                }
+            }
+            resultado.append(candidato_direto)
+            print(f"      {candidato_direto['id']} score=0.0 address={addr_hex} {candidato_direto['asm']}")
+            continue  # Pula o restante da busca em catálogo para este alvo
+        # ===============================================
 
         avaliados = []
 
@@ -4096,10 +4147,39 @@ def consolidar(
 # ITEM PARA O LLM
 # =============================================================================
 
-def criar_item_llm(
-    candidato: Dict[str, Any],
-    alvo: Dict[str, Any],
-) -> Dict[str, Any]:
+def criar_item_llm(candidato: Optional[Dict[str, Any]], alvo: Dict[str, Any]) -> Dict[str, Any]:
+    if alvo.get("is_direct_address"):
+        # Resolve o endereço real: pega da postcondition EIP ou extrai do texto se já for hex
+        eip_post = alvo.get("postconditions", {}).get("EIP")
+        if eip_post is not None:
+            addr_hex = hex32(eip_post)
+        else:
+            addr_hex = alvo["gadget"] if alvo["gadget"].lower().startswith("0x") else "0x00000000"
+
+        return {
+            "target": {
+                "index": alvo["index"],
+                "gadget": alvo["gadget"],
+                "stack_data": {k: hex(v) for k, v in alvo.get("stack_data", {}).items()},
+                "postconditions": {k: hex(v) for k, v in alvo.get("postconditions", {}).items()},
+                "requirements": {}
+            },
+            "candidate": {
+                "id": f"DIRECT_{alvo['index']:02d}",
+                "address": addr_hex,  # <-- Corrigido para usar o endereço em formato hex (ex: 0x7C862144)
+                "asm": alvo["gadget"],
+                "instruction_count_total": 0,
+                "instruction_count_body": 0,
+                "instructions": [],
+                "semantic": {},
+                "control_flow": {}
+            },
+            "ranking": {
+                "distance": 0.0,
+                "reasons": ["Endereço estático / Ponteiro direto genérico"],
+                "warnings": []
+            }
+        }
 
     filtro = candidato.get(
         "_filter",
@@ -4528,6 +4608,9 @@ def main():
                 etapa[
                     "gadget"
                 ],
+
+            "is_direct_address":  
+                etapa.get("is_direct_address", False),
 
             "stack_data":
                 etapa[
