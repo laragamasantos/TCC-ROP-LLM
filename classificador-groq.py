@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import keystone
 from groq import Groq, RateLimitError
@@ -67,6 +67,20 @@ PAGE_SIZE = 0x1000
 MAX_INSTRUCOES_EMULACAO = 500
 
 SENTINEL_ADDRESS = 0xEEEE0000
+
+REGISTRADORES_GERAIS = ("EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP")
+
+REGISTRADORES_UNICORN = {
+    "EAX": UC_X86_REG_EAX,
+    "EBX": UC_X86_REG_EBX,
+    "ECX": UC_X86_REG_ECX,
+    "EDX": UC_X86_REG_EDX,
+    "ESI": UC_X86_REG_ESI,
+    "EDI": UC_X86_REG_EDI,
+    "EBP": UC_X86_REG_EBP,
+}
+
+PADRAO_PREFIXO_DIRETO = r"^(PTR|API|DIRECT):\s*"
 
 
 # ============================================================
@@ -177,6 +191,25 @@ def normalizar_asm(text: str) -> str:
     return text
 
 
+def remover_prefixo_direto(asm: str) -> str:
+    """Remove apenas o prefixo de metadados usado em entradas diretas."""
+    return re.sub(PADRAO_PREFIXO_DIRETO, "", asm, flags=re.IGNORECASE).strip()
+
+
+def e_gadget_direto(gadget_id: str) -> bool:
+    return gadget_id.startswith("DIRECT_")
+
+
+def e_ponteiro_direto_puro(gadget_id: str, asm: str) -> bool:
+    """Distingue um valor estático de uma API direta executável."""
+    asm_sem_prefixo = remover_prefixo_direto(asm)
+    return (
+        e_gadget_direto(gadget_id)
+        and asm_sem_prefixo.lower().startswith("0x")
+        and not asm.lower().startswith("api:")
+    )
+
+
 def extrair_json_valido(content: str) -> Any:
     text = content.strip()
 
@@ -219,7 +252,7 @@ def carregar_ambiente(path: Path) -> EmulationEnvironment:
     raw_registers = data.get("initial_registers", {})
     initial_registers = {
         reg: parse_uint32(raw_registers.get(reg, 0))
-        for reg in ("EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP")
+        for reg in REGISTRADORES_GERAIS
     }
 
     memory = {
@@ -785,9 +818,6 @@ def validar_selecoes_compactas(
 
     selected_options = {}
     
-    # Mapeia apenas os passos que possuem opções válidas
-    passos_com_opcoes = [step for step in steps if cache_blocos.get(step.index)]
-    
     # Se a LLM enviou seleções baseadas no total de passos, precisamos alinhar:
     for idx, step in enumerate(steps):
         options = cache_blocos.get(step.index, [])
@@ -859,12 +889,11 @@ def decodificar_layout_compacto(
             gadget_info = seq[position]
             gadget_id = gadget_info["id"]
             asm_text = gadget_info.get("asm", "").strip()
-            asm_limpo = re.sub(r"^(PTR|API|DIRECT):\s*", "", asm_text, flags=re.IGNORECASE).strip()
 
             # === INTERCEPÇÃO INTELIGENTE (FORÇAR STACK_DATA) ===
             # Se a LLM marcou como "G", mas o item é um ponteiro estático puro (ex: PTR: 0x011d3960),
             # nós o forçamos a virar STACK_DATA ("D") automaticamente para evitar o erro de fetch.
-            is_pure_pointer = gadget_id.startswith("DIRECT_") and asm_limpo.lower().startswith("0x") and not asm_text.lower().startswith("api:")
+            is_pure_pointer = e_ponteiro_direto_puro(gadget_id, asm_text)
 
             if is_pure_pointer:
                 addr_val = parse_uint32(gadget_info["address"])
@@ -978,8 +1007,8 @@ def validar_integridade_sequencias(
         
         # Limpa o prefixo (PTR:, API:, DIRECT:) antes de verificar se é um ponteiro de dados puro
         is_pure_pointer_step = all(
-            g["id"].startswith("DIRECT_") and 
-            re.sub(r"^(PTR|API|DIRECT):\s*", "", g["asm"], flags=re.IGNORECASE).strip().lower().startswith("0x")
+            e_gadget_direto(g["id"])
+            and remover_prefixo_direto(g["asm"]).lower().startswith("0x")
             for g in seq
         )
         if is_pure_pointer_step:
@@ -1163,23 +1192,126 @@ def mapear_stack(mu: Uc, env: EmulationEnvironment) -> Tuple[int, int]:
     return (map_start, map_end)
 
 
+def inicializar_registradores(mu: Uc, env: EmulationEnvironment) -> None:
+    for nome, constante in REGISTRADORES_UNICORN.items():
+        mu.reg_write(constante, env.initial_registers.get(nome, 0))
+
+
+def mapear_memoria_inicial(
+    mu: Uc,
+    env: EmulationEnvironment,
+    paginas_mapeadas: Set[int],
+) -> None:
+    for address, value in env.memory.items():
+        mapear_pagina_se_necessario(
+            mu,
+            paginas_mapeadas,
+            address,
+            UC_PROT_READ | UC_PROT_WRITE,
+        )
+        mu.mem_write(address, struct.pack("<I", value & 0xFFFFFFFF))
+
+
+def compilar_e_mapear_gadgets(
+    mu: Uc,
+    gadget_by_id: Dict[str, GadgetInfo],
+    paginas_mapeadas: Set[int],
+) -> Tuple[Dict[int, bytes], Dict[int, GadgetInfo], List[str]]:
+    """Compila e mapeia gadgets preservando a ordem original do catálogo."""
+    compiled = {}
+    gadget_map = {}
+    errors = []
+
+    for info in gadget_by_id.values():
+        if e_gadget_direto(info.gadget_id):
+            compiled[info.address] = b"\xc3"
+            gadget_map[info.address] = info
+            start_page = info.address & ~(PAGE_SIZE - 1)
+            mapear_pagina_se_necessario(
+                mu,
+                paginas_mapeadas,
+                start_page,
+                UC_PROT_READ | UC_PROT_EXEC,
+            )
+            mu.mem_write(info.address, b"\xc3")
+            continue
+
+        try:
+            code = compilar_assembly(info.asm)
+        except Exception as exc:
+            errors.append(f"{info.gadget_id}: erro no assembly: {exc}")
+            continue
+
+        compiled[info.address] = code
+        gadget_map[info.address] = info
+
+        start_page = info.address & ~(PAGE_SIZE - 1)
+        end_address = info.address + len(code) - 1
+        end_page = end_address & ~(PAGE_SIZE - 1)
+
+        page = start_page
+        while page <= end_page:
+            mapear_pagina_se_necessario(
+                mu,
+                paginas_mapeadas,
+                page,
+                UC_PROT_READ | UC_PROT_EXEC,
+            )
+            page += PAGE_SIZE
+
+        mu.mem_write(info.address, code)
+
+    return compiled, gadget_map, errors
+
+
+def serializar_layout(layout: List[Dict[str, Any]]) -> bytes:
+    raw_stack = bytearray()
+    for item in layout:
+        value = parse_uint32(item["valor_hex"])
+        raw_stack.extend(struct.pack("<I", value))
+    raw_stack.extend(struct.pack("<I", SENTINEL_ADDRESS))
+    return bytes(raw_stack)
+
+
+def calcular_esp_inicial(layout: List[Dict[str, Any]], stack_base: int) -> int:
+    """Simula o deslocamento inicial, incluindo paddings após o primeiro gadget."""
+    esp_offset = 4
+    for item in layout[1:]:
+        if item["type"] != "PADDING_DUMMY":
+            break
+        esp_offset += 4
+    return (stack_base + esp_offset) & 0xFFFFFFFF
+
+
+def criar_estado_emulador(
+    trace: List[InstructionTrace],
+    current_instruction: Optional[InstructionTrace],
+    reason: TerminationReason,
+    env: EmulationEnvironment,
+    stack_map_start: int,
+    stack_map_end: int,
+    gadget_map: Dict[int, GadgetInfo],
+) -> EmulatorState:
+    return EmulatorState(
+        trace=trace,
+        current_instruction=current_instruction,
+        reason=reason,
+        stack_base=env.stack_base,
+        stack_size=env.stack_size,
+        stack_map_start=stack_map_start,
+        stack_map_end=stack_map_end,
+        gadget_map=gadget_map,
+    )
+
+
 # ============================================================
 # ESTADO FINAL
 # ============================================================
 
 def registrar_estado_final(mu: Uc) -> Dict[str, int]:
     state = {}
-    registers = {
-        "EAX": UC_X86_REG_EAX,
-        "EBX": UC_X86_REG_EBX,
-        "ECX": UC_X86_REG_ECX,
-        "EDX": UC_X86_REG_EDX,
-        "ESI": UC_X86_REG_ESI,
-        "EDI": UC_X86_REG_EDI,
-        "EBP": UC_X86_REG_EBP,
-    }
 
-    for reg, const in registers.items():
+    for reg, const in REGISTRADORES_UNICORN.items():
         state[reg] = mu.reg_read(const) & 0xFFFFFFFF
 
     state["EIP"] = mu.reg_read(UC_X86_REG_EIP) & 0xFFFFFFFF
@@ -1199,7 +1331,7 @@ def validar_postconditions_finais(
 
     for step in steps:
         for key, value in step.postconditions.items():
-            if key in ("EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP") and isinstance(value, int):
+            if key in REGISTRADORES_GERAIS and isinstance(value, int):
                 expected[key] = value
 
     for reg, expected_value in expected.items():
@@ -1237,116 +1369,58 @@ def emular_layout(
 
     stack_map_start, stack_map_end = mapear_stack(mu, env)
 
-    for reg, const in {
-        "EAX": UC_X86_REG_EAX,
-        "EBX": UC_X86_REG_EBX,
-        "ECX": UC_X86_REG_ECX,
-        "EDX": UC_X86_REG_EDX,
-        "ESI": UC_X86_REG_ESI,
-        "EDI": UC_X86_REG_EDI,
-        "EBP": UC_X86_REG_EBP,
-    }.items():
-        mu.reg_write(const, env.initial_registers.get(reg, 0))
+    inicializar_registradores(mu, env)
+    mapear_memoria_inicial(mu, env, paginas_mapeadas)
 
-    for addr, value in env.memory.items():
-        mapear_pagina_se_necessario(mu, paginas_mapeadas, addr, UC_PROT_READ | UC_PROT_WRITE)
-        mu.mem_write(addr, struct.pack("<I", value & 0xFFFFFFFF))
-
-    compiled = {}
-    gadget_map = {}
-
-    for info in gadget_by_id.values():
-        
-        # === CORREÇÃO: TRATAMENTO DE ENDEREÇOS DIRETOS NA EMULAÇÃO ===
-        if info.gadget_id.startswith("DIRECT_"):
-            compiled[info.address] = b"\xc3" # Stub RET de segurança
-            gadget_map[info.address] = info
-            
-            # Mapeia a página do endereço da API no Unicorn para evitar falha de fetch
-            start_page = info.address & ~(PAGE_SIZE - 1)
-            mapear_pagina_se_necessario(mu, paginas_mapeadas, start_page, UC_PROT_READ | UC_PROT_EXEC)
-            mu.mem_write(info.address, b"\xc3")
-            continue
-        # ============================================================
-
-        try:
-            code = compilar_assembly(info.asm)
-        except Exception as exc:
-            errors.append(f"{info.gadget_id}: erro no assembly: {exc}")
-            continue
-
-        compiled[info.address] = code
-        gadget_map[info.address] = info
-
-        start_page = info.address & ~(PAGE_SIZE - 1)
-        end_address = info.address + len(code) - 1
-        end_page = end_address & ~(PAGE_SIZE - 1)
-        
-        page = start_page
-        while page <= end_page:
-            mapear_pagina_se_necessario(mu, paginas_mapeadas, page, UC_PROT_READ | UC_PROT_EXEC)
-            page += PAGE_SIZE
-
-        mu.mem_write(info.address, code)
+    compiled, gadget_map, compilation_errors = compilar_e_mapear_gadgets(
+        mu,
+        gadget_by_id,
+        paginas_mapeadas,
+    )
+    errors.extend(compilation_errors)
 
     if errors:
         final_state = registrar_estado_final(mu)
         return (
-            EmulatorState(
-                trace=trace,
-                current_instruction=None,
-                reason=TerminationReason.EMULATION_ERROR,
-                stack_base=env.stack_base,
-                stack_size=env.stack_size,
-                stack_map_start=stack_map_start,
-                stack_map_end=stack_map_end,
-                gadget_map=gadget_map,
+            criar_estado_emulador(
+                trace,
+                None,
+                TerminationReason.EMULATION_ERROR,
+                env,
+                stack_map_start,
+                stack_map_end,
+                gadget_map,
             ),
             final_state,
             errors,
             False,
         )
 
-    raw_stack = bytearray()
-    for item in layout:
-        value = parse_uint32(item["valor_hex"])
-        raw_stack.extend(struct.pack("<I", value))
-
-    raw_stack.extend(struct.pack("<I", SENTINEL_ADDRESS))
+    raw_stack = serializar_layout(layout)
 
     if len(raw_stack) > env.stack_size:
         errors.append("Layout maior que stack_size.")
         final_state = registrar_estado_final(mu)
         return (
-            EmulatorState(
-                trace=trace,
-                current_instruction=None,
-                reason=TerminationReason.EMULATION_ERROR,
-                stack_base=env.stack_base,
-                stack_size=env.stack_size,
-                stack_map_start=stack_map_start,
-                stack_map_end=stack_map_end,
-                gadget_map=gadget_map,
+            criar_estado_emulador(
+                trace,
+                None,
+                TerminationReason.EMULATION_ERROR,
+                env,
+                stack_map_start,
+                stack_map_end,
+                gadget_map,
             ),
             final_state,
             errors,
             False,
         )
 
-    mu.mem_write(env.stack_base, bytes(raw_stack))
+    mu.mem_write(env.stack_base, raw_stack)
 
     primeiro_gadget = parse_uint32(layout[0]["valor_hex"])
     
-    # Calcula o deslocamento inicial do ESP simulando o epílogo da vulnerabilidade (ex: RETN 4)
-    # Se houver itens declarados como "P" (PADDING) logo após o primeiro gadget, o ESP os pula.
-    esp_offset = 4
-    for item in layout[1:]:
-        if item["type"] == "PADDING_DUMMY":
-            esp_offset += 4
-        else:
-            break
-            
-    mu.reg_write(UC_X86_REG_ESP, (env.stack_base + esp_offset) & 0xFFFFFFFF)
+    mu.reg_write(UC_X86_REG_ESP, calcular_esp_inicial(layout, env.stack_base))
 
     instruction_counter = {"value": 0}
 
@@ -1439,15 +1513,14 @@ def emular_layout(
     success = reason == TerminationReason.SUCCESS_SENTINEL and not errors
 
     return (
-        EmulatorState(
-            trace=trace,
-            current_instruction=current_instruction,
-            reason=reason,
-            stack_base=env.stack_base,
-            stack_size=env.stack_size,
-            stack_map_start=stack_map_start,
-            stack_map_end=stack_map_end,
-            gadget_map=gadget_map,
+        criar_estado_emulador(
+            trace,
+            current_instruction,
+            reason,
+            env,
+            stack_map_start,
+            stack_map_end,
+            gadget_map,
         ),
         final_state,
         errors,
@@ -1604,6 +1677,43 @@ OPT0:0:G0004914[ECX<-S[0];RET:0;Δ8]
 # FASE 2
 # ============================================================
 
+def validar_layout_antes_da_emulacao(
+    steps: List[TargetStep],
+    selections: List[int],
+    cache_blocos: Dict[int, List[Dict[str, Any]]],
+    layout: List[Dict[str, Any]],
+    gadget_by_id: Dict[str, GadgetInfo],
+    normalize_errors: List[str],
+) -> List[str]:
+    """Executa as validações na mesma ordem e com curto-circuito do pipeline."""
+    errors = list(normalize_errors)
+
+    if not errors:
+        errors.extend(
+            validar_integridade_sequencias(
+                steps,
+                selections,
+                cache_blocos,
+                layout,
+            )
+        )
+
+    if not errors:
+        errors.extend(
+            validar_fluxo_semantico_dados_concretos(
+                steps,
+                selections,
+                cache_blocos,
+                layout,
+                gadget_by_id,
+            )
+        )
+
+    if not errors:
+        errors.extend(validar_d_sem_justificativa(layout, gadget_by_id))
+
+    return errors
+
 def executar_fase2(
     client: Groq,
     steps: List[TargetStep],
@@ -1665,22 +1775,14 @@ def executar_fase2(
             layout = []
             normalize_errors = [str(exc)]
 
-        errors = list(normalize_errors)
-
-        if not errors:
-            errors.extend(
-                validar_integridade_sequencias(steps, selections, cache_blocos, layout)
-            )
-
-        if not errors:
-            errors.extend(
-                validar_fluxo_semantico_dados_concretos(steps, selections, cache_blocos, layout, gadget_by_id)
-            )
-
-        if not errors:
-            errors.extend(
-                validar_d_sem_justificativa(layout, gadget_by_id)
-            )
+        errors = validar_layout_antes_da_emulacao(
+            steps,
+            selections,
+            cache_blocos,
+            layout,
+            gadget_by_id,
+            normalize_errors,
+        )
 
         if errors:
             erros_finais = errors
@@ -1817,6 +1919,16 @@ def salvar_resultado(texto: str) -> None:
     print(f"\n[OK] Relatório escrito em: '{ARQUIVO_SAIDA}'")
 
 
+def validar_arquivos_entrada() -> None:
+    for path in (
+        CAMINHO_TODOS_BLOCOS,
+        CAMINHO_CADEIA_ALVO,
+        CAMINHO_AMBIENTE,
+    ):
+        if not path.exists():
+            raise FileNotFoundError(path)
+
+
 # ============================================================
 # MAIN
 # ============================================================
@@ -1833,16 +1945,13 @@ def main() -> None:
     client = Groq(api_key=api_key)
     print("[*] Cliente Groq conectado com sucesso.")
 
-    if not CAMINHO_TODOS_BLOCOS.exists():
-        raise FileNotFoundError(CAMINHO_TODOS_BLOCOS)
-    if not CAMINHO_CADEIA_ALVO.exists():
-        raise FileNotFoundError(CAMINHO_CADEIA_ALVO)
-    if not CAMINHO_AMBIENTE.exists():
-        raise FileNotFoundError(CAMINHO_AMBIENTE)
+    validar_arquivos_entrada()
 
     env = carregar_ambiente(CAMINHO_AMBIENTE)
 
-    (candidates_by_step, gadget_by_id, gadget_by_address) = carregar_catalogo(CAMINHO_TODOS_BLOCOS)
+    candidates_by_step, gadget_by_id, _gadget_by_address = carregar_catalogo(
+        CAMINHO_TODOS_BLOCOS
+    )
     print(f"[*] Gadgets carregados: {len(gadget_by_id)}")
 
     steps = extrair_target_steps(CAMINHO_CADEIA_ALVO)
@@ -1853,9 +1962,20 @@ def main() -> None:
         print(f"  Passo {step.index}: {json.dumps(values, ensure_ascii=False)}")
 
     print("\n--- FASE 1: BUSCA DE EQUIVALÊNCIA SEMÂNTICA ---")
-    cache_blocos = executar_fase1(client=client, steps=steps, candidates_by_step=candidates_by_step, gadget_by_id=gadget_by_id)
+    cache_blocos = executar_fase1(
+        client=client,
+        steps=steps,
+        candidates_by_step=candidates_by_step,
+        gadget_by_id=gadget_by_id,
+    )
 
-    resultado = executar_fase2(client=client, steps=steps, cache_blocos=cache_blocos, gadget_by_id=gadget_by_id, env=env)
+    resultado = executar_fase2(
+        client=client,
+        steps=steps,
+        cache_blocos=cache_blocos,
+        gadget_by_id=gadget_by_id,
+        env=env,
+    )
 
     relatorio = imprimir_resultado(resultado)
     print(relatorio)
