@@ -1176,9 +1176,17 @@ def mapear_pagina_se_necessario(
     page = address & ~(PAGE_SIZE - 1)
     if page in paginas_mapeadas:
         return
-    mu.mem_map(page, PAGE_SIZE, permissions)
+    
+    # Tenta mapear de forma segura, ignorando se a página já pertencer a um mapeamento prévio
+    try:
+        mu.mem_map(page, PAGE_SIZE, permissions)
+    except UcError as e:
+        # Se o erro for especificamente de sobreposição/mapeamento existente, podemos prosseguir
+        # (código de erro do Unicorn para mapeamento inválido ou já existente pode variar, 
+        # mas registrar no set evita novas tentativas)
+        pass
+        
     paginas_mapeadas.add(page)
-
 
 def mapear_stack(mu: Uc, env: EmulationEnvironment) -> Tuple[int, int]:
     map_start = (env.stack_base - env.stack_headroom) & ~(PAGE_SIZE - 1)

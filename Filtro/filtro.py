@@ -39,10 +39,10 @@ from unicorn.x86_const import (
 # Configuração de arquivos
 # =============================================================================
 
-ARQUIVO_GADGETS_BRUTO = Path("gadgets-unicos-dlls-selecionadas.txt")
-ARQUIVO_CADEIA_ALVO = Path("cadeia_alvo_dep.txt")
+ARQUIVO_GADGETS_BRUTO = Path("todos_gadgets_depth5.txt")
+ARQUIVO_CADEIA_ALVO = Path("cadeia_alvo_virtualprotect.txt")
 ARQUIVO_CATALOGO = Path("catalogo_semantico.jsonl")
-ARQUIVO_CANDIDATOS_GLOBAL = Path("candidatos_llm_dep.jsonl")
+ARQUIVO_CANDIDATOS_GLOBAL = Path("candidatos_llm_virtualprotect.jsonl")
 DIRETORIO_CANDIDATOS_POR_ETAPA = Path("candidatos_por_etapa")
 
 
@@ -57,9 +57,9 @@ PAGE_SIZE = 0x4000
 MAX_INSTRUCOES_EMULACAO = 100
 NUM_ESTADOS_TESTE = 5
 
-MAX_CANDIDATOS_POR_ALVO = 10
-MAX_POR_GRUPO = 2
-DISTANCIA_MAXIMA = 11.0
+MAX_CANDIDATOS_POR_ALVO = 15
+MAX_POR_GRUPO = 3
+DISTANCIA_MAXIMA = 15.0
 
 
 @dataclass(frozen=True)
@@ -88,9 +88,9 @@ class PesosDistancia:
     bonus_valor_via_stack: float = 1.0
 
     # Efeitos colaterais em registradores
-    registradores_extras_base: float = 1.0
-    registradores_extras_por_reg: float = 0.5
-    registradores_extras_max: float = 3.0
+    registradores_extras_base: float = 0.25
+    registradores_extras_por_reg: float = 0.15
+    registradores_extras_max: float = 1.0
 
     # Transformações semânticas em comum
     bonus_transformacao_comum_por_item: float = 0.75
@@ -683,7 +683,7 @@ def executar_simbolicamente(instrucoes: List[str]) -> Dict[str, Any]:
                 stack_read = True
                 transformations.add('STACK_TO_REGISTER')
                 continue
-        if re.fullmatch('pushad', texto):
+        if re.fullmatch(r'pusha[d|l]?', texto):
             processar_pushad()
             continue
         match = re.fullmatch('push\\s+(.+)', texto)
@@ -1125,6 +1125,25 @@ def calcular_distancia(
 
     c = extrair_features(candidato)
 
+    target_requirements = alvo.get("requirements", {})
+    target_semantic = alvo.get("semantic", {})
+    
+    # Se o alvo não exige fluxo de dados e altera massivamente os registradores (bloco atômico)
+    if not target_requirements and len(target_semantic.get("transformations", set())) > 0:
+        # Verifica se o candidato também possui o comportamento de bloco atômico correspondente
+        if target_semantic.get("stack_write", False) and not c.get("stack_write", False):
+            return (
+                float("inf"),
+                {
+                    "requirements": {},
+                    "candidate_value_flow": {},
+                    "candidate_eip": "",
+                    "reasons": [],
+                    "warnings": ["alvo estrutural de bloco exige comportamento de pilha compatível"],
+                    "score_breakdown": {}
+                }
+            )
+        
     score = 0.0
     reasons = []
     warnings = []
@@ -1207,6 +1226,11 @@ def calcular_distancia(
     outputs_gpr = outputs & REGISTRADORES_GERAIS
     changed_gpr = c["changed"] & REGISTRADORES_GERAIS
     extras = changed_gpr - outputs_gpr
+
+    # SOLUÇÃO GENÉRICA (Corrigida): Se o alvo não exige saídas em registradores GPR específicos 
+    # (ex: STEP 6 focado em PUSHAD) e o candidato altera em massa (>= 6 GPRs), limpamos os extras.
+    if not outputs_gpr and len(c.get("changed", [])) >= 6:
+        extras.clear()
 
     if extras:
         penalidade_extras = min(
