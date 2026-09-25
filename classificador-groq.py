@@ -46,11 +46,11 @@ from unicorn.x86_const import (
 MODELO_FASE1 = "openai/gpt-oss-120b"
 MODELO_FASE2 = "qwen/qwen3.8-27b"
 
-CAMINHO_TODOS_BLOCOS = Path("candidatos_llm_virtualprotect.jsonl")
-CAMINHO_CADEIA_ALVO = Path("cadeia_alvo_virtualprotect.txt")
-CAMINHO_AMBIENTE = Path("ambiente_emulacao_virtualprotect.json")
+CAMINHO_TODOS_BLOCOS = Path("candidatos_llm_dep_inst6.jsonl")
+CAMINHO_CADEIA_ALVO = Path("cadeia_alvo_dep.txt")
+CAMINHO_AMBIENTE = Path("ambiente_emulacao_dep.json")
 
-ARQUIVO_SAIDA = "resultado_layout_completo.txt"
+ARQUIVO_SAIDA = "resultado_layout_completo_dep_inst6.txt"
 
 MAX_TENTATIVAS_LLM = 5
 ESPERA_INICIAL_RETRY = 10
@@ -489,33 +489,31 @@ def executar_chamada_llm(
 # ============================================================
 
 SYSTEM_FASE1 = """
-Você é um especialista em análise semântica de gadgets x86 32-bit.
+Você é um especialista em análise semântica de cadeias ROP x86 32-bit.
 
-Selecione no máximo 3 sequências de gadgets entre os candidatos
-fornecidos que sejam semanticamente equivalentes ao bloco alvo.
+Selecione no máximo 3 sequências de gadgets entre os candidatos fornecidos que sejam semanticamente equivalentes ao bloco alvo.
+
+CRITÉRIOS DE EQUIVALÊNCIA E EFEITOS COLATERAIS:
+
+1. Efeitos Benignos (PERMITIDOS como colaterais):
+   - Operações lógicas auto-referenciais que não alteram o valor numérico final: `OR reg, reg`, `AND reg, reg`, `TEST reg, reg`, `CMP reg, reg`.
+   - Instruções que alteram apenas as FLAGS da CPU (Zero, Carry, Sign, etc.).
+   - Modificação de registradores que NÃO fazem parte das postconditions do passo.
+
+2. Compensação de Pilha (PERMITIDA):
+   - Gadgets que consumam bytes extras da pilha (ex: `ADD ESP, 0xC`, `POP reg` extra) são válidos. O sistema resolverá o deslocamento do ESP injetando DUMMY PADDING ("P") posteriormente.
+
+3. Efeitos Fatais (REJEITE IMEDIATAMENTE, ***A NÃO SER QUE SEJAM O OBJETIVO DO ALVO***):
+   - **Acessos à Memória:** Rejeite gadgets que façam leituras/escritas indesejadas (ex: `MOV [reg], ...`). *EXCEÇÃO:* Se o GADGET ALVO explicitamente realizar acesso à memória (ex: `MOV EAX, [ECX]`), procure candidatos que façam o mesmo de forma segura.
+   - **Corrupção de Fluxo (PUSH/PUSHAD/CALL/JMP):** Rejeite instruções que empilhem dados ou alterem o EIP antes do RET. *EXCEÇÃO:* Se o GADGET ALVO for explicitamente um `PUSHAD`, `PUSH` ou salto de execução, você deve aceitá-los e buscar equivalentes.
+   - **Corrupção de Pilha (POP ESP, XCHG ESP, ...):** Rejeite modificações diretas no Stack Pointer (Stack Pivots), a menos que o alvo seja um Stack Pivot.
 
 Considere:
-- registradores escritos e preservados;
-- dependências;
-- fluxo de dados;
-- ESP;
-- bytes consumidos/produzidos na pilha;
-- POP;
-- PUSH;
-- PUSHAD/PUSHAL;
-- RET;
-- RET N;
-- leituras e escritas de memória;
-- origem e endereço dos acessos;
-- EIP;
-- fluxo de controle;
-- flags;
-- efeitos colaterais observáveis.
+- Fluxo de dados e dependências;
+- ESP, EIP e bytes consumidos/produzidos na pilha.
 
-Uma postcondition isolada não é suficiente.
-Não assuma compensação posterior.
-Não invente gadgets, IDs, endereços ou assembly.
-Use somente candidatos fornecidos.
+Uma postcondition isolada não é suficiente para aprovar; o gadget inteiro deve ser avaliado seguindo os critérios acima.
+Não invente gadgets, IDs, endereços ou assembly. Use somente candidatos fornecidos.
 
 FORMATO OBRIGATÓRIO DE RESPOSTA (JSON):
 {
@@ -529,7 +527,7 @@ FORMATO OBRIGATÓRIO DE RESPOSTA (JSON):
   ]
 }
 
-Se não houver equivalente, retorne:
+Se não houver equivalente seguro e válido, retorne:
 {
   "opcoes_equivalentes": []
 }
