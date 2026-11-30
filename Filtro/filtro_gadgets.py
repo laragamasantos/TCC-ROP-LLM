@@ -41,10 +41,9 @@ from unicorn.x86_const import (
 # =============================================================================
 
 ARQUIVO_GADGETS_BRUTO = Path("todos_gadgets_depth5.txt")
-ARQUIVO_CADEIA_ALVO = Path("cadeia_alvo_dep.txt")
+ARQUIVO_CADEIA_ALVO = Path("cadeia_alvo_virtualprotect.txt")
 ARQUIVO_CATALOGO = Path("catalogo_semantico.jsonl")
-ARQUIVO_CANDIDATOS_GLOBAL = Path("candidatos_llm_dep_inst6.jsonl")
-DIRETORIO_CANDIDATOS_POR_ETAPA = Path("candidatos_por_etapa")
+ARQUIVO_CANDIDATOS_GLOBAL = Path("candidatos_llm_vp_sem_rest.jsonl")
 
 
 # =============================================================================
@@ -61,9 +60,9 @@ NUM_ESTADOS_TESTE = 5
 MAX_CANDIDATOS_POR_ALVO = 15
 MAX_POR_GRUPO = 3
 DISTANCIA_MAXIMA = 15.0
-MIN_INSTRUCOES_GADGET_LONGO = 3
-SEMENTE_TESTE_K = 1337
-PERCENTUAIS_TESTE_K = (0, 10, 25, 50, 75, 90, 100)
+MIN_INSTRUCOES_GADGET_LONGO = 4
+SEMENTE_TESTE_K = 88
+PERCENTUAIS_TESTE_K = (0, 20, 40, 60, 80, 100)
 
 
 @dataclass(frozen=True)
@@ -1090,10 +1089,7 @@ def extrair_features(gadget: Dict[str, Any]) -> Dict[str, Any]:
             eip_expression = expr_unknown("INVALID_EIP_EXPRESSION")
 
     return {
-        "length": semantic.get(
-            "length",
-            gadget.get("instruction_count_total", 0),
-        ),
+        "length": obter_comprimento_efetivo_gadget(gadget),
         "body_length": semantic.get(
             "body_length",
             gadget.get("instruction_count_body", 0),
@@ -1408,7 +1404,7 @@ def calcular_distancia(
 def chave_diversidade(gadget: Dict[str, Any]) -> Tuple:
     semantic = gadget.get('semantic', {})
     return (
-        semantic.get('length'),
+        obter_comprimento_efetivo_gadget(gadget),
         tuple(sorted(semantic.get('transformations', []))),
         tuple(sorted(semantic.get('registers_changed', []))),
         semantic.get('stack_read', False),
@@ -1427,6 +1423,70 @@ def gadget_utilizavel(gadget: Dict[str, Any]) -> bool:
     return False
 
 
+def obter_textos_instrucoes_gadget(gadget: Dict[str, Any]) -> List[str]:
+    instrucoes = gadget.get('instructions') or []
+    textos = []
+    for instrucao in instrucoes:
+        if isinstance(instrucao, dict):
+            texto = instrucao.get('asm', '')
+        else:
+            texto = str(instrucao)
+        if texto:
+            textos.append(texto)
+
+    if not textos and gadget.get('asm'):
+        textos = separar_instrucoes(gadget['asm'])
+
+    return textos
+
+
+def normalizar_operando_para_nop(operando: str) -> str:
+    texto = operando.lower().strip()
+    texto = re.sub(r'\b(byte|word|dword|qword)\s+ptr\b', '', texto)
+    texto = texto.replace(' ', '')
+    texto = texto.replace('+0x00', '')
+    texto = texto.replace('+0', '')
+    return texto
+
+
+def instrucao_equivalente_nop(instrucao: str) -> bool:
+    texto = instrucao.lower().strip()
+    match = re.match(r'([a-z][a-z0-9]*)\b(.*)', texto)
+
+    if not match:
+        return False
+
+    mnemonico = match.group(1).upper()
+    operandos_texto = match.group(2).strip()
+
+    if mnemonico == 'NOP':
+        return True
+
+    operandos = [
+        normalizar_operando_para_nop(operando)
+        for operando in operandos_texto.split(',')
+        if operando.strip()
+    ]
+
+    if len(operandos) != 2:
+        return False
+
+    origem, destino = operandos
+
+    if mnemonico in {'XCHG', 'MOV'}:
+        return origem == destino
+
+    if mnemonico == 'LEA':
+        return destino == f'[{origem}]'
+
+    return False
+
+
+def contar_instrucoes_nop_equivalentes(gadget: Dict[str, Any]) -> int:
+    textos = obter_textos_instrucoes_gadget(gadget)
+    return sum(1 for texto in textos if instrucao_equivalente_nop(texto))
+
+
 def obter_comprimento_gadget(gadget: Dict[str, Any]) -> int:
     semantic = gadget.get('semantic', {})
     comprimento = semantic.get('length')
@@ -1440,8 +1500,14 @@ def obter_comprimento_gadget(gadget: Dict[str, Any]) -> int:
         return 0
 
 
+def obter_comprimento_efetivo_gadget(gadget: Dict[str, Any]) -> int:
+    comprimento_bruto = obter_comprimento_gadget(gadget)
+    instrucoes_nop = contar_instrucoes_nop_equivalentes(gadget)
+    return max(0, comprimento_bruto - instrucoes_nop)
+
+
 def gadget_longo(gadget: Dict[str, Any]) -> bool:
-    return obter_comprimento_gadget(gadget) >= MIN_INSTRUCOES_GADGET_LONGO
+    return obter_comprimento_efetivo_gadget(gadget) >= MIN_INSTRUCOES_GADGET_LONGO
 
 
 def selecionar_candidatos(
@@ -1450,12 +1516,19 @@ def selecionar_candidatos(
     etapas_com_restricao_longos: Optional[Set[int]] = None,
 ) -> List[Dict[str, Any]]:
     etapas_com_restricao_longos = etapas_com_restricao_longos or set()
-    base = [gadget for gadget in catalogo if gadget_utilizavel(gadget)]
+    utilizaveis = [gadget for gadget in catalogo if gadget_utilizavel(gadget)]
+    base = utilizaveis
     base_longa = [gadget for gadget in base if gadget_longo(gadget)]
+    gadgets_com_nop_efetivo = [
+        gadget
+        for gadget in base
+        if contar_instrucoes_nop_equivalentes(gadget) > 0
+    ]
     print()
     print('========== FILTRO ==========')
-    print(f'[*] Gadgets utilizáveis: {len(base)}')
-    print(f'[*] Gadgets longos utilizáveis: {len(base_longa)}')
+    print(f'[*] Gadgets utilizáveis: {len(utilizaveis)}')
+    print(f'[*] Gadgets com NOP/equivalente mantidos na base: {len(gadgets_com_nop_efetivo)}')
+    print(f'[*] Gadgets longos utilizáveis por comprimento efetivo: {len(base_longa)}')
     if etapas_com_restricao_longos:
         etapas = ', '.join(f'{indice:02d}' for indice in sorted(etapas_com_restricao_longos))
         print(f'[*] Etapas com restrição de gadgets longos: {etapas}')
@@ -1553,30 +1626,6 @@ def criar_item_llm(
     filtro = candidato.get('_filter', {})
     details = filtro.get('details', {})
     return {'target': {'index': alvo['index'], 'gadget': alvo['gadget'], 'stack_data': {reg: hex(valor) for reg, valor in alvo.get('stack_data', {}).items()}, 'postconditions': {reg: hex(valor) for reg, valor in alvo.get('postconditions', {}).items()}, 'requirements': details.get('requirements', {})}, 'candidate': {'id': candidato['id'], 'address': candidato['address'], 'asm': candidato['asm'], 'instruction_count_total': candidato['instruction_count_total'], 'instruction_count_body': candidato['instruction_count_body'], 'instructions': candidato['instructions'], 'semantic': candidato['semantic'], 'control_flow': candidato['control_flow']}, 'ranking': {'distance': filtro.get('distance'), 'reasons': details.get('reasons', []), 'warnings': details.get('warnings', []), 'details': details}}
-
-
-def salvar_candidatos_por_etapa(
-    candidatos: List[Dict[str, Any]],
-    alvos: List[Dict[str, Any]],
-) -> None:
-    DIRETORIO_CANDIDATOS_POR_ETAPA.mkdir(parents=True, exist_ok=True)
-    alvos_por_indice = {alvo['index']: alvo for alvo in alvos}
-    candidatos_por_etapa = defaultdict(list)
-    for candidato in candidatos:
-        filtro = candidato.get('_filter', {})
-        indice = filtro.get('target_index')
-        if indice is None:
-            continue
-        candidatos_por_etapa[indice].append(candidato)
-    for indice, alvo in sorted(alvos_por_indice.items()):
-        etapa_candidatos = candidatos_por_etapa.get(indice, [])
-        etapa_candidatos.sort(key=lambda x: x['_filter']['distance'])
-        caminho = DIRETORIO_CANDIDATOS_POR_ETAPA / f'etapa_{indice:02d}.jsonl'
-        with open(caminho, 'w', encoding='utf-8') as f:
-            for candidato in etapa_candidatos:
-                item = criar_item_llm(candidato, alvo)
-                f.write(json.dumps(item, ensure_ascii=False, separators=(',', ':')) + '\n')
-        print(f'[OK] Etapa [{indice:02d}] -> {len(etapa_candidatos)} candidatos -> {caminho.name}')
 
 
 def salvar_arquivo_global(
@@ -1778,16 +1827,15 @@ def executar_pipeline(etapas_com_restricao_longos: Set[int]) -> None:
     print(f'[*] Candidatos antes da consolidação: {len(candidatos)}')
     candidatos = consolidar(candidatos)
     print(f'[*] Candidatos únicos globais: {len(candidatos)}')
-    salvar_candidatos_por_etapa(candidatos, alvos)
     salvar_arquivo_global(candidatos, alvos)
     print()
     print('========== ESTATÍSTICAS ==========')
     distribuicao = defaultdict(int)
     for candidato in candidatos:
-        tamanho = candidato['instruction_count_total']
+        tamanho = obter_comprimento_efetivo_gadget(candidato)
         distribuicao[tamanho] += 1
     for tamanho, quantidade in sorted(distribuicao.items()):
-        print(f'{tamanho:2d} instruções: {quantidade}')
+        print(f'{tamanho:2d} instruções efetivas: {quantidade}')
 
 
 # -----------------------------------------------------------------------------
